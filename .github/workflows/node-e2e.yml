@@ -67,7 +67,7 @@ jobs:
           set -e -x
           script/setup/install-seccomp
           script/setup/install-runc
-          script/setup/install-cni
+          script/setup/install-cni $(grep containernetworking/plugins go.mod | awk '{print $2}')
           make binaries GO_BUILD_FLAGS="-mod=vendor"
           sudo make install
 
@@ -118,7 +118,7 @@ jobs:
           # https://github.com/kubernetes/kubernetes/blob/v1.33.2/test/e2e_node/resource_metrics_test.go#L67-L71
           sudo make test-e2e-node \
             FOCUS='\[NodeConformance\]|\[Feature:.+\]|\[Feature\]' \
-            SKIP='\[Flaky\]|\[Slow\]|\[Serial\]|\[Feature:UserNamespacesSupport\]|\[Feature:PodLifecycleSleepActionAllowZero\]|\[Feature:UserNamespacesPodSecurityStandards\]|\[Feature:KubeletCredentialProviders\]|\[Feature:LockContention\]|\[Feature:SCTPConnectivity\]|\[Feature:ResourceMetrics\]|\[Feature:RelaxedEnvironmentVariableValidation\]|\[Alpha\]|should be able to pull from private registry with secret|should be able to pull from private registry with credential provider' \
+            SKIP='\[Flaky\]|\[Slow\]|\[Serial\]|\[Feature:UserNamespacesSupport\]|\[Feature:PodLifecycleSleepActionAllowZero\]|\[Feature:UserNamespacesPodSecurityStandards\]|\[Feature:KubeletCredentialProviders\]|\[Feature:LockContention\]|\[Feature:SCTPConnectivity\]|\[Feature:ResourceMetrics\]|\[Alpha\]' \
             TEST_ARGS='--kubelet-flags="--cgroup-driver=systemd --cgroups-per-qos=true --cgroup-root=/ --runtime-cgroups=/system.slice/containerd.service"'
 
       - name: Collect Logs on Failure

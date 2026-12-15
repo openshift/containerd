@@ -23,7 +23,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/containerd/containerd/contrib/seccomp/kernelversion"
+	"github.com/containerd/containerd/v2/pkg/kernelversion"
 	"github.com/opencontainers/runtime-spec/specs-go"
 )
 
@@ -46,6 +46,8 @@ func arches() []specs.Arch {
 	case "riscv64":
 		// ArchRISCV32 (SCMP_ARCH_RISCV32) does not exist
 		return []specs.Arch{specs.ArchRISCV64}
+	case "loong64":
+		return []specs.Arch{specs.ArchLOONGARCH64}
 	default:
 		return []specs.Arch{}
 	}
@@ -188,9 +190,6 @@ func DefaultProfile(sp *specs.Spec) *specs.LinuxSeccomp {
 				"ioprio_set",
 				"io_setup",
 				"io_submit",
-				"io_uring_enter",
-				"io_uring_register",
-				"io_uring_setup",
 				"ipc",
 				"kill",
 				"landlock_add_rule",
@@ -416,45 +415,6 @@ func DefaultProfile(sp *specs.Spec) *specs.LinuxSeccomp {
 			Action: specs.ActAllow,
 			Args:   []specs.LinuxSeccompArg{},
 		},
-		// Allow socket(2) for all address families except AF_VSOCK and AF_ALG.
-		// NOTE: on socketcall(2)-based ABIs (for example 32-bit x86), socket()
-		// goes through socketcall(2), which is allowed unconditionally above.
-		// These arg filters only apply to the direct socket syscall.
-		//
-		// Do not use one rule with both "arg0 != AF_VSOCK" and "arg0 != AF_ALG".
-		// runc splits repeated argument-index conditions into separate
-		// libseccomp rules, so they behave like OR and allow both blocked
-		// domains.
-		//
-		// Do not combine explicit ERRNO rules with a broad socket ALLOW.
-		// libseccomp can make the ERRNO branch unreachable, collapse an
-		// unconditional ALLOW into a bare syscall allow, or silently reject
-		// repeated not-equal checks.
-		//
-		// These three single-condition ranges make AF_ALG and AF_VSOCK match
-		// none and fall through to the default errno action.
-		{
-			Names:  []string{"socket"},
-			Action: specs.ActAllow,
-			Args: []specs.LinuxSeccompArg{
-				{
-					Index: 0,
-					Value: unix.AF_ALG,
-					Op:    specs.OpLessThan,
-				},
-			},
-		},
-		{
-			Names:  []string{"socket"},
-			Action: specs.ActAllow,
-			Args: []specs.LinuxSeccompArg{
-				{
-					Index: 0,
-					Value: unix.AF_ALG + 1,
-					Op:    specs.OpEqualTo,
-				},
-			},
-		},
 		{
 			Names:  []string{"socket"},
 			Action: specs.ActAllow,
@@ -462,7 +422,7 @@ func DefaultProfile(sp *specs.Spec) *specs.LinuxSeccomp {
 				{
 					Index: 0,
 					Value: unix.AF_VSOCK,
-					Op:    specs.OpGreaterThan,
+					Op:    specs.OpNotEqual,
 				},
 			},
 		},
