@@ -11,7 +11,7 @@ The transfer API consists of a single operation which can be called with various
 In Go the API looks like,
 ```go
 type Transferrer interface {
-	Transfer(ctx context.Context, source interface{}, destination interface{}, opts ...Opt) error
+	Transfer(ctx context.Context, source any, destination any, opts ...Opt) error
 }
 ```
 
@@ -24,7 +24,12 @@ service Transfer {
 message TransferRequest {
 	google.protobuf.Any source = 1;
 	google.protobuf.Any destination = 2;
-	// + options
+	TransferOptions options = 3;
+}
+
+message TransferOptions {
+ string progress_stream = 1;
+ // Progress min interval
 }
 ```
 
@@ -37,10 +42,10 @@ message TransferRequest {
 | Registry    | Image Store | "pull"      | 1.7 |
 | Image Store | Registry    | "push"      | 1.7 |
 | Object stream (Archive) | Image Store | "import" | 1.7 |
-| Image Store | Object stream (Archive) | "export" | 1.7 (in progress) |
+| Image Store | Object stream (Archive) | "export" | 1.7 |
 | Object stream (Layer) | Mount/Snapshot | "unpack" | Not implemented |
 | Mount/Snapshot | Object stream (Layer) | "diff" | Not implemented |
-| Image Store | Image Store | "tag" | Not implemented |
+| Image Store | Image Store | "tag" | 1.7 |
 | Registry | Registry | mirror registry image | Not implemented |
 
 ### Local containerd daemon support
@@ -99,7 +104,7 @@ Streaming is used by the transfer service to send or receive data streams as par
 
 ### Progress
 
-Progress is an asynchronous callback sent from the server to the client. It is normally representing in the Go interface as a simple callback function, which the the client implements and the server calls.
+Progress is an asynchronous callback sent from the server to the client. It is normally representing in the Go interface as a simple callback function, which the client implements and the server calls.
 
 From Go types progress uses these types
 ```go

@@ -19,7 +19,7 @@
 package shim
 
 import (
-	gocontext "context"
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -28,80 +28,91 @@ import (
 	"strings"
 
 	"github.com/containerd/console"
-	"github.com/containerd/containerd/api/runtime/task/v2"
-	"github.com/containerd/containerd/cmd/ctr/commands"
-	"github.com/containerd/containerd/namespaces"
-	ptypes "github.com/containerd/containerd/protobuf/types"
-	"github.com/containerd/containerd/runtime/v2/shim"
+	taskv2 "github.com/containerd/containerd/api/runtime/task/v2"
+	task "github.com/containerd/containerd/api/runtime/task/v3"
+	"github.com/containerd/log"
 	"github.com/containerd/ttrpc"
 	"github.com/containerd/typeurl/v2"
 	"github.com/opencontainers/runtime-spec/specs-go"
-	"github.com/sirupsen/logrus"
-	"github.com/urfave/cli"
+	"github.com/urfave/cli/v3"
+
+	"github.com/containerd/containerd/v2/cmd/ctr/commands"
+	"github.com/containerd/containerd/v2/pkg/namespaces"
+	ptypes "github.com/containerd/containerd/v2/pkg/protobuf/types"
+	"github.com/containerd/containerd/v2/pkg/shim"
 )
 
 var fifoFlags = []cli.Flag{
-	cli.StringFlag{
+	&cli.StringFlag{
 		Name:  "stdin",
 		Usage: "Specify the path to the stdin fifo",
 	},
-	cli.StringFlag{
+	&cli.StringFlag{
 		Name:  "stdout",
 		Usage: "Specify the path to the stdout fifo",
 	},
-	cli.StringFlag{
+	&cli.StringFlag{
 		Name:  "stderr",
 		Usage: "Specify the path to the stderr fifo",
 	},
-	cli.BoolFlag{
-		Name:  "tty,t",
-		Usage: "Enable tty support",
+	&cli.BoolFlag{
+		Name:    "tty",
+		Aliases: []string{"t"},
+		Usage:   "Enable tty support",
 	},
 }
 
 // Command is the cli command for interacting with a task
-var Command = cli.Command{
+var Command = &cli.Command{
 	Name:  "shim",
 	Usage: "Interact with a shim directly",
 	Flags: []cli.Flag{
-		cli.StringFlag{
+		&cli.StringFlag{
 			Name:  "id",
-			Usage: "Container id",
+			Usage: "shim ID",
+		},
+		&cli.StringFlag{
+			Name:  "shim-address",
+			Usage: "shim address (default: computed from shim ID)",
 		},
 	},
-	Subcommands: []cli.Command{
+	DisableSliceFlagSeparator: true,
+	Commands: []*cli.Command{
 		deleteCommand,
 		execCommand,
 		startCommand,
 		stateCommand,
+		shutdownCommand,
+		pprofCommand,
 	},
 }
 
-var startCommand = cli.Command{
+var startCommand = &cli.Command{
 	Name:  "start",
 	Usage: "Start a container with a task",
-	Action: func(context *cli.Context) error {
-		service, err := getTaskService(context)
+	Action: func(ctx context.Context, cmd *cli.Command) error {
+		service, err := getTaskService(cmd)
 		if err != nil {
 			return err
 		}
-		_, err = service.Start(gocontext.Background(), &task.StartRequest{
-			ID: context.Args().First(),
+		_, err = service.Start(context.Background(), &task.StartRequest{
+			ID: cmd.Args().First(),
 		})
 		return err
 	},
+	DisableSliceFlagSeparator: true,
 }
 
-var deleteCommand = cli.Command{
+var deleteCommand = &cli.Command{
 	Name:  "delete",
 	Usage: "Delete a container with a task",
-	Action: func(context *cli.Context) error {
-		service, err := getTaskService(context)
+	Action: func(ctx context.Context, cmd *cli.Command) error {
+		service, err := getTaskService(cmd)
 		if err != nil {
 			return err
 		}
-		r, err := service.Delete(gocontext.Background(), &task.DeleteRequest{
-			ID: context.Args().First(),
+		r, err := service.Delete(context.Background(), &task.DeleteRequest{
+			ID: cmd.Args().First(),
 		})
 		if err != nil {
 			return err
@@ -109,71 +120,151 @@ var deleteCommand = cli.Command{
 		fmt.Printf("container deleted and returned exit status %d\n", r.ExitStatus)
 		return nil
 	},
+	DisableSliceFlagSeparator: true,
 }
 
-var stateCommand = cli.Command{
-	Name:  "state",
-	Usage: "Get the state of all the processes of the task",
-	Action: func(context *cli.Context) error {
-		service, err := getTaskService(context)
-		if err != nil {
-			return err
+var shutdownCommand = &cli.Command{
+	Name:  "shutdown",
+	Usage: "Shutdown shim if there is no active container",
+	Flags: []cli.Flag{
+		&cli.IntFlag{
+			Name:  "api-version",
+			Usage: "shim API version {2,3}",
+			Value: 3,
+			Action: func(ctx context.Context, cmd *cli.Command, v int) error {
+				if v != 2 && v != 3 {
+					return fmt.Errorf("api-version must be 2 or 3")
+				}
+				return nil
+			},
+		},
+	},
+	DisableSliceFlagSeparator: true,
+	Action: func(ctx context.Context, cmd *cli.Command) error {
+		switch cmd.Int("api-version") {
+		case 2:
+			service, err := getTaskServiceV2(cmd)
+			if err != nil {
+				return err
+			}
+			_, err = service.Shutdown(context.Background(), &taskv2.ShutdownRequest{})
+			if err != nil {
+				return err
+			}
+		default:
+			service, err := getTaskService(cmd)
+			if err != nil {
+				return err
+			}
+			_, err = service.Shutdown(context.Background(), &task.ShutdownRequest{})
+			if err != nil {
+				return err
+			}
 		}
-		r, err := service.State(gocontext.Background(), &task.StateRequest{
-			ID: context.GlobalString("id"),
-		})
-		if err != nil {
-			return err
+		return nil
+	},
+}
+
+var stateCommand = &cli.Command{
+	Name:  "state",
+	Usage: "Get the state of all main process of the task",
+	Flags: []cli.Flag{
+		&cli.StringFlag{
+			Name:    "task-id",
+			Aliases: []string{"t"},
+			Usage:   "task ID",
+		},
+		&cli.IntFlag{
+			Name:  "api-version",
+			Usage: "shim API version {2,3}",
+			Value: 3,
+			Action: func(ctx context.Context, cmd *cli.Command, v int) error {
+				if v != 2 && v != 3 {
+					return fmt.Errorf("api-version must be 2 or 3")
+				}
+				return nil
+			},
+		},
+	},
+	DisableSliceFlagSeparator: true,
+	Action: func(ctx context.Context, cmd *cli.Command) error {
+		id := cmd.String("task-id")
+		if id == "" {
+			id = cmd.String("id")
+		}
+
+		var r any
+		switch cmd.Int("api-version") {
+		case 2:
+			service, err := getTaskServiceV2(cmd)
+			if err != nil {
+				return err
+			}
+			r, err = service.State(context.Background(), &taskv2.StateRequest{
+				ID: id,
+			})
+			if err != nil {
+				return err
+			}
+		default:
+			service, err := getTaskService(cmd)
+			if err != nil {
+				return err
+			}
+			r, err = service.State(context.Background(), &task.StateRequest{
+				ID: id,
+			})
+			if err != nil {
+				return err
+			}
 		}
 		commands.PrintAsJSON(r)
 		return nil
 	},
 }
 
-var execCommand = cli.Command{
+var execCommand = &cli.Command{
 	Name:  "exec",
 	Usage: "Exec a new process in the task's container",
 	Flags: append(fifoFlags,
-		cli.BoolFlag{
-			Name:  "attach,a",
-			Usage: "Stay attached to the container and open the fifos",
+		&cli.BoolFlag{
+			Name:    "attach",
+			Aliases: []string{"a"},
+			Usage:   "Stay attached to the container and open the fifos",
 		},
-		cli.StringSliceFlag{
-			Name:  "env,e",
-			Usage: "Add environment vars",
-			Value: &cli.StringSlice{},
+		&cli.StringSliceFlag{
+			Name:    "env",
+			Aliases: []string{"e"},
+			Usage:   "Add environment vars",
 		},
-		cli.StringFlag{
+		&cli.StringFlag{
 			Name:  "cwd",
 			Usage: "Current working directory",
 		},
-		cli.StringFlag{
+		&cli.StringFlag{
 			Name:  "spec",
 			Usage: "Runtime spec",
 		},
 	),
-	Action: func(context *cli.Context) error {
-		service, err := getTaskService(context)
+	DisableSliceFlagSeparator: true,
+	Action: func(ctx context.Context, cmd *cli.Command) error {
+		service, err := getTaskService(cmd)
 		if err != nil {
 			return err
 		}
-		var (
-			id  = context.Args().First()
-			ctx = gocontext.Background()
-		)
-
+		id := cmd.Args().First()
 		if id == "" {
 			return errors.New("exec id must be provided")
 		}
 
-		tty := context.Bool("tty")
-		wg, err := prepareStdio(context.String("stdin"), context.String("stdout"), context.String("stderr"), tty)
+		tty := cmd.Bool("tty")
+		wg, err := prepareStdio(cmd.String("stdin"), cmd.String("stdout"), cmd.String("stderr"), tty)
 		if err != nil {
 			return err
 		}
 
 		// read spec file and extract Any object
-		spec, err := os.ReadFile(context.String("spec"))
+		spec, err := os.ReadFile(cmd.String("spec"))
 		if err != nil {
 			return err
 		}
@@ -188,9 +279,9 @@ var execCommand = cli.Command{
 				TypeUrl: url,
 				Value:   spec,
 			},
-			Stdin:    context.String("stdin"),
-			Stdout:   context.String("stdout"),
-			Stderr:   context.String("stderr"),
+			Stdin:    cmd.String("stdin"),
+			Stdout:   cmd.String("stdout"),
+			Stderr:   cmd.String("stderr"),
 			Terminal: tty,
 		}
 		if _, err := service.Exec(ctx, rq); err != nil {
@@ -203,8 +294,8 @@ var execCommand = cli.Command{
 			return err
 		}
 		fmt.Printf("exec running with pid %d\n", r.Pid)
-		if context.Bool("attach") {
-			logrus.Info("attaching")
+		if cmd.Bool("attach") {
+			log.L.Info("attaching")
 			if tty {
 				current := console.Current()
 				defer current.Reset()
@@ -229,22 +320,45 @@ var execCommand = cli.Command{
 	},
 }
 
-func getTaskService(context *cli.Context) (task.TaskService, error) {
-	id := context.GlobalString("id")
-	if id == "" {
-		return nil, fmt.Errorf("container id must be specified")
+func getTaskService(cmd *cli.Command) (task.TTRPCTaskService, error) {
+	client, err := getTTRPCClient(cmd)
+	if err != nil {
+		return nil, err
 	}
-	ns := context.GlobalString("namespace")
+	return task.NewTTRPCTaskClient(client), nil
+}
+func getTaskServiceV2(cmd *cli.Command) (taskv2.TTRPCTaskService, error) {
+	client, err := getTTRPCClient(cmd)
+	if err != nil {
+		return nil, err
+	}
+	return taskv2.NewTTRPCTaskClient(client), nil
+}
 
-	// /containerd-shim/ns/id/shim.sock is the old way to generate shim socket,
-	// compatible it
-	s1 := filepath.Join(string(filepath.Separator), "containerd-shim", ns, id, "shim.sock")
-	// this should not error, ctr always get a default ns
-	ctx := namespaces.WithNamespace(gocontext.Background(), ns)
-	s2, _ := shim.SocketAddress(ctx, context.GlobalString("address"), id)
-	s2 = strings.TrimPrefix(s2, "unix://")
+func getTTRPCClient(cmd *cli.Command) (*ttrpc.Client, error) {
+	id := cmd.String("id")
+	shimAddress := cmd.String("shim-address")
+	if id == "" && shimAddress == "" {
+		return nil, fmt.Errorf("shim ID (--id) or address (--shim-address) must be specified")
+	}
+	ns := cmd.String("namespace")
 
-	for _, socket := range []string{s2, "\x00" + s1} {
+	sockets := make([]string, 0)
+	if shimAddress != "" {
+		trimmed := strings.TrimPrefix(shimAddress, "unix://")
+		sockets = append(sockets, trimmed)
+	}
+	if id != "" {
+		// /containerd-shim/ns/id/shim.sock is the old way to generate shim socket,
+		// compatible it
+		s1 := filepath.Join(string(filepath.Separator), "containerd-shim", ns, id, "shim.sock")
+		// this should not error, ctr always get a default ns
+		ctx := namespaces.WithNamespace(context.Background(), ns)
+		s2, _ := shim.SocketAddress(ctx, cmd.String("address"), id, false)
+		s2 = strings.TrimPrefix(s2, "unix://")
+		sockets = append(sockets, s2, "\x00"+s1)
+	}
+	for _, socket := range sockets {
 		conn, err := net.Dial("unix", socket)
 		if err == nil {
 			client := ttrpc.NewClient(conn)
@@ -252,9 +366,9 @@ func getTaskService(context *cli.Context) (task.TaskService, error) {
 			// TODO(stevvooe): This actually leaks the connection. We were leaking it
 			// before, so may not be a huge deal.
 
-			return task.NewTaskClient(client), nil
+			return client, nil
 		}
 	}
 
-	return nil, fmt.Errorf("fail to connect to container %s's shim", id)
+	return nil, fmt.Errorf("fail to connect to container shim with sockets: %v", sockets)
 }

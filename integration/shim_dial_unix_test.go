@@ -30,9 +30,9 @@ import (
 	"testing"
 	"time"
 
-	v1shimcli "github.com/containerd/containerd/runtime/v1/shim/client"
-	v2shimcli "github.com/containerd/containerd/runtime/v2/shim"
+	v2shimcli "github.com/containerd/containerd/v2/pkg/shim"
 	"github.com/containerd/ttrpc"
+	"github.com/stretchr/testify/require"
 )
 
 const abstractSocketPrefix = "\x00"
@@ -47,10 +47,8 @@ func TestFailFastWhenConnectShim(t *testing.T) {
 
 	// abstract Unix domain sockets are only for Linux.
 	if runtime.GOOS == "linux" {
-		t.Run("abstract-unix-socket-v1", testFailFastWhenConnectShim(true, v1shimcli.AnonDialer))
 		t.Run("abstract-unix-socket-v2", testFailFastWhenConnectShim(true, v2shimcli.AnonDialer))
 	}
-	t.Run("normal-unix-socket-v1", testFailFastWhenConnectShim(false, v1shimcli.AnonDialer))
 	t.Run("normal-unix-socket-v2", testFailFastWhenConnectShim(false, v2shimcli.AnonDialer))
 }
 
@@ -125,14 +123,40 @@ func testFailFastWhenConnectShim(abstract bool, dialFn dialFunc) func(*testing.T
 			t.Fatalf("failed to dial: %v", err)
 		}
 
+		pollECONNREFUSED := func(addr string) error {
+			to := time.After(2 * time.Second)
+			for {
+				select {
+				case <-to:
+					return errors.New("timeout waiting for ECONNREFUSED")
+				default:
+				}
+
+				conn, err := dialFn(addr, 100*time.Millisecond)
+				if err != nil {
+					if errors.Is(err, syscall.ECONNREFUSED) {
+						return nil
+					}
+				} else {
+					conn.Close()
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+
 		// NOTE(fuweid):
 		//
 		// UnixListener will unlink that the socket file when call Close.
 		// Disable unlink when close to keep the socket file.
 		listener.(*net.UnixListener).SetUnlinkOnClose(false)
 
-		listener.Close()
-		ttrpcSrv.Shutdown(ctx)
+		// Rely on Shutdown to close the listener during the normal path. The deferred close remains as a panic safeguard.
+		shutdownCtx, shutdownCancel := context.WithTimeout(ctx, 5*time.Second)
+		err = ttrpcSrv.Shutdown(shutdownCtx)
+		shutdownCancel()
+		require.NoError(t, err)
+
+		require.NoError(t, pollECONNREFUSED(addr))
 
 		checkDialErr(addr, errCh, syscall.ECONNREFUSED)
 

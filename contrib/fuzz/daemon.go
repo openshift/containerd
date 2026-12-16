@@ -1,5 +1,3 @@
-//go:build gofuzz
-
 /*
    Copyright The containerd Authors.
 
@@ -19,29 +17,77 @@
 package fuzz
 
 import (
+	"context"
 	"sync"
 	"time"
 
-	"github.com/containerd/containerd/cmd/containerd/command"
+	"github.com/containerd/containerd/v2/cmd/containerd/server"
+	"github.com/containerd/containerd/v2/cmd/containerd/server/config"
+	"github.com/containerd/containerd/v2/defaults"
+	"github.com/containerd/containerd/v2/version"
+)
+
+const (
+	defaultRoot    = "/var/lib/containerd"
+	defaultState   = "/tmp/containerd"
+	defaultAddress = "/tmp/containerd/containerd.sock"
 )
 
 var (
 	initDaemon sync.Once
 )
 
-func startDaemonForFuzzing(arguments []string) {
-	app := command.App()
-	_ = app.Run(arguments)
-}
-
 func startDaemon() {
-	args := []string{"--log-level", "debug"}
+	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	errC := make(chan error, 1)
+
 	go func() {
-		// This is similar to invoking the
-		// containerd binary.
-		// See contrib/fuzz/oss_fuzz_build.sh
-		// for more info.
-		startDaemonForFuzzing(args)
+		defer close(errC)
+
+		srvconfig := &config.Config{
+			Version: version.ConfigVersion,
+			Root:    defaultRoot,
+			State:   defaultState,
+			Debug: config.Debug{
+				Level: "debug",
+			},
+			Plugins: map[string]any{
+				"io.containerd.server.v1.grpc": map[string]any{
+					"address":               defaultAddress,
+					"max_recv_message_size": defaults.DefaultMaxRecvMsgSize,
+					"max_send_message_size": defaults.DefaultMaxSendMsgSize,
+				},
+			},
+			DisabledPlugins: []string{},
+			RequiredPlugins: []string{},
+		}
+
+		server, err := server.New(ctx, srvconfig)
+		if err != nil {
+			errC <- err
+			return
+		}
+
+		defer server.Stop()
+		if err := server.Start(ctx); err != nil {
+			errC <- err
+			return
+		}
+
+		server.Wait()
 	}()
-	time.Sleep(time.Second * 4)
+
+	var err error
+	select {
+	case err = <-errC:
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+
+	if err != nil {
+		panic(err)
+	}
 }

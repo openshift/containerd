@@ -23,8 +23,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/containerd/containerd/integration/images"
-	"github.com/containerd/containerd/integration/platform"
+	"github.com/containerd/containerd/v2/integration/client"
+	"github.com/containerd/containerd/v2/integration/images"
 	"github.com/stretchr/testify/require"
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
@@ -35,7 +35,7 @@ func TestImageLoad(t *testing.T) {
 	// image manifest of `testImage` on WS2025 host. Temporarily
 	// skipping this test for WS2025 while its fixed on docker.
 	// This test is validated on WS2022 anyway.
-	if goruntime.GOOS == "windows" && platform.SkipTestOnHost() {
+	if goruntime.GOOS == "windows" && client.SkipTestOnHost() {
 		t.Skip("Temporarily skip validating on WS2025")
 	}
 

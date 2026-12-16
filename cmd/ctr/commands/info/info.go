@@ -17,10 +17,11 @@
 package info
 
 import (
+	"context"
+
 	api "github.com/containerd/containerd/api/services/introspection/v1"
-	"github.com/containerd/containerd/cmd/ctr/commands"
-	ptypes "github.com/containerd/containerd/protobuf/types"
-	"github.com/urfave/cli"
+	"github.com/containerd/containerd/v2/cmd/ctr/commands"
+	"github.com/urfave/cli/v3"
 )
 
 type Info struct {
@@ -28,21 +29,22 @@ type Info struct {
 }
 
 // Command is a cli command to output the containerd server info
-var Command = cli.Command{
+var Command = &cli.Command{
 	Name:  "info",
 	Usage: "Print the server info",
-	Action: func(context *cli.Context) error {
-		client, ctx, cancel, err := commands.NewClient(context)
+	Action: func(ctx context.Context, cmd *cli.Command) error {
+		client, ctx, cancel, err := commands.NewClient(ctx, cmd)
 		if err != nil {
 			return err
 		}
 		defer cancel()
 		var info Info
-		info.Server, err = client.IntrospectionService().Server(ctx, &ptypes.Empty{})
+		info.Server, err = client.IntrospectionService().Server(ctx)
 		if err != nil {
 			return err
 		}
 		commands.PrintAsJSON(info)
 		return nil
 	},
+	DisableSliceFlagSeparator: true,
 }

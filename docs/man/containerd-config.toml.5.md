@@ -26,8 +26,8 @@ settings.
 **version**
 : The version field in the config file specifies the config’s version. If no
 version number is specified inside the config file then it is assumed to be a
-version 1 config and parsed as such. Please use version = 2 to enable version 2
-config as version 1 has been deprecated.
+version 1 config and parsed as such. Version 4 is the latest config version.
+Older configs are automatically migrated on startup.
 
 **root**
 : The root directory for containerd metadata. (Default: "/var/lib/containerd")
@@ -38,8 +38,11 @@ config as version 1 has been deprecated.
 **plugin_dir**
 : The directory for dynamic plugins to be stored
 
-**[grpc]**
-: Section for gRPC socket listener settings. Contains the following properties:
+**[grpc]** *(deprecated in version 4)*
+: Section for gRPC socket listener settings. In version 4, use the server
+plugins **io.containerd.server.v1.grpc** and **io.containerd.server.v1.grpc-tcp**
+instead. Existing configs are migrated automatically. Contains the following
+properties:
 
 - **address** (Default: "/run/containerd/containerd.sock")
 - **tcp_address**
@@ -50,25 +53,32 @@ config as version 1 has been deprecated.
 - **max_recv_message_size**
 - **max_send_message_size**
 
-**[ttrpc]**
-: Section for TTRPC settings. Contains properties:
+**[ttrpc]** *(deprecated in version 4)*
+: Section for TTRPC settings. In version 4, use the server plugin
+**io.containerd.server.v1.ttrpc** instead. In prior versions, when the TTRPC
+address was not explicitly set it was derived from the GRPC address
+(grpcAddress + ".ttrpc") and inherited GRPC’s UID/GID. In version 4, each
+server plugin is independently configured; the TTRPC plugin uses its own
+defaults when its configuration block is omitted. Contains properties:
 
 - **address** (Default: "")
 - **uid** (Default: 0)
 - **gid** (Default: 0)
 
-**[debug]**
-: Section to enable and configure a debug socket listener. Contains four properties:
+**[debug]** *(deprecated in version 4)*
+: Section to enable and configure a debug socket listener. In version 4, use the
+server plugin **io.containerd.server.v1.debug** instead. Contains properties:
 
-- **address** (Default: "/run/containerd/debug.sock")
+- **address** (Default: "") Debug endpoint does not listen by default
 - **uid** (Default: 0)
 - **gid** (Default: 0)
 - **level** (Default: "info") sets the debug log level. Supported levels are:
   "trace", "debug", "info", "warn", "error", "fatal", "panic"
 - **format** (Default: "text") sets log format. Supported formats are "text" and "json"
 
-**[metrics]**
-: Section to enable and configure a metrics listener. Contains two properties:
+**[metrics]** *(deprecated in version 4)*
+: Section to enable and configure a metrics listener. In version 4, use the
+server plugin **io.containerd.server.v1.metrics** instead. Contains properties:
 
 - **address** (Default: "") Metrics endpoint does not listen by default
 - **grpc_histogram** (Default: false) Turn on or off gRPC histogram metrics
@@ -87,6 +97,33 @@ The following plugins are enabled by default and their settings are shown below.
 Plugins that are not enabled by default will provide their own configuration values
 documentation.
 
+- **[plugins."io.containerd.server.v1.grpc"]** configures the main gRPC server listener (version 4):
+  - **address** (Default: "/run/containerd/containerd.sock")
+  - **uid** (Default: effective UID)
+  - **gid** (Default: effective GID)
+  - **max_recv_message_size** (Default: 16777216)
+  - **max_send_message_size** (Default: 16777216)
+- **[plugins."io.containerd.server.v1.grpc-tcp"]** configures the TCP gRPC server listener (version 4).
+  Skipped if address is empty:
+  - **address** (Default: "")
+  - **tls_cert**, **tls_key**, **tls_ca**, **tls_common_name**
+  - **max_recv_message_size** (Default: 16777216)
+  - **max_send_message_size** (Default: 16777216)
+- **[plugins."io.containerd.server.v1.ttrpc"]** configures the TTRPC server listener (version 4).
+  In version 4, this plugin is configured independently from the gRPC plugin.
+  If the plugin block is omitted, the TTRPC server binds to its own default
+  address rather than deriving one from the gRPC address:
+  - **address** (Default: "/run/containerd/containerd.sock.ttrpc")
+  - **uid** (Default: effective UID)
+  - **gid** (Default: effective GID)
+- **[plugins."io.containerd.server.v1.debug"]** configures the debug server listener (version 4).
+  Skipped if address is empty:
+  - **address** (Default: "")
+  - **uid** (Default: 0)
+  - **gid** (Default: 0)
+- **[plugins."io.containerd.server.v1.metrics"]** configures the metrics HTTP listener (version 4).
+  Skipped if address is empty:
+  - **address** (Default: "")
 - **[plugins."io.containerd.monitor.v1.cgroups"]** has one option __no_prometheus__ (Default: **false**)
 - **[plugins."io.containerd.service.v1.diff-service"]** has one option __default__, a list by default set to **["walking"]**
 - **[plugins."io.containerd.gc.v1.scheduler"]** has several options that perform advanced tuning for the scheduler:
@@ -110,6 +147,15 @@ documentation.
     for cache and memory bandwidth management.
     See [RDT configuration](https://github.com/intel/goresctrl/blob/main/doc/rdt.md#configuration)
     for details of the file format.
+- **[plugins."io.containerd.grpc.v1.cri".containerd]** contains options for the CRI plugin, and child nodes for CRI options:
+  - **default_runtime_name** (Default: **"runc"**) specifies the default runtime name
+- **[plugins."io.containerd.grpc.v1.cri".containerd.runtimes]** one or more container runtimes, each with a unique name
+- **[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.<runtime>]** a runtime named `<runtime>`
+- **[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.<runtime>.options]** options for the named `<runtime>`, most important:
+  -  **BinaryName** specifies the path to the actual runtime to be invoked by the shim, e.g. `"/usr/bin/runc"`
+
+
+
 
 **oom_score**
 : The out of memory (OOM) score applied to the containerd daemon process (Default: 0)
@@ -151,32 +197,30 @@ the main config.
 - **path** (Default: "") Path or name of the binary
 - **args** (Default: "[]") Args to the binary
 
-## EXAMPLE
+## EXAMPLES
 
-The following is a complete **config.toml** default configuration example:
+### Version 4 Configuration
+
+The following is a **config.toml** example using version 4, where server
+settings are configured as plugins:
 
 ```toml
-version = 2
+version = 4
 
 root = "/var/lib/containerd"
 state = "/run/containerd"
 oom_score = 0
 imports = ["/etc/containerd/runtime_*.toml", "./debug.toml"]
 
-[grpc]
+[plugins."io.containerd.server.v1.grpc"]
   address = "/run/containerd/containerd.sock"
-  uid = 0
-  gid = 0
 
-[debug]
+[plugins."io.containerd.server.v1.ttrpc"]
+  address = "/run/containerd/containerd.sock.ttrpc"
+
+[plugins."io.containerd.server.v1.debug"]
   address = "/run/containerd/debug.sock"
-  uid = 0
-  gid = 0
   level = "info"
-
-[metrics]
-  address = ""
-  grpc_histogram = false
 
 [cgroup]
   path = ""
@@ -199,6 +243,52 @@ imports = ["/etc/containerd/runtime_*.toml", "./debug.toml"]
     blockio_config_file = ""
     rdt_config_file = ""
 ```
+
+### Multiple Runtimes
+
+The following is an example partial configuration with two runtimes:
+
+```toml
+[plugins]
+
+  [plugins."io.containerd.grpc.v1.cri"]
+
+    [plugins."io.containerd.grpc.v1.cri".containerd]
+      default_runtime_name = "runc"
+
+      [plugins."io.containerd.grpc.v1.cri".containerd.runtimes]
+        [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc]
+          privileged_without_host_devices = false
+          runtime_type = "io.containerd.runc.v2"
+
+          [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+            BinaryName = "/usr/bin/runc"
+
+        [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.other]
+          privileged_without_host_devices = false
+          runtime_type = "io.containerd.runc.v2"
+
+          [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.other.options]
+            BinaryName = "/usr/bin/path-to-runtime"
+```
+
+The above creates two named runtime configurations - named `runc` and `other` - and sets the default runtime to `runc`.
+The above are used _solely_ for runtimes invoked via CRI. To use the non-default "other" runtime in this example,
+a spec will include the runtime handler named "other" to specify the desire to use the named runtime config.
+
+The CRI specification includes a [`runtime_handler` field](https://github.com/kubernetes/cri-api/blob/de5f1318aede866435308f39cb432618a15f104e/pkg/apis/runtime/v1/api.proto#L476), which will reference the named runtime.
+
+It is important to note the naming convention. Runtimes are under `[plugins."io.containerd.grpc.v1.cri".containerd.runtimes]`,
+with each runtime given a unique name, e.g. `[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc]`.
+In addition, each runtime can have shim-specific options under `[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.<runtime>.options]`,
+for example, `[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]`.
+
+The `io.containerd.runc.v2` runtime is used to run OCI-compatible runtimes on Linux, such as runc.  In the example above, the `runtime_type`
+field specifies the shim to use (`io.containerd.runc.v2`) while the `BinaryName` field is a shim-specific option which specifies the path to the
+OCI runtime.
+
+For the example configuration named "runc", the shim will launch `/usr/bin/runc` as the OCI runtime.  For the example configuration named
+"other", the shim will launch `/usr/bin/path-to-runtime` instead.
 
 ## BUGS
 

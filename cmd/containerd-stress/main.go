@@ -28,13 +28,15 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/containerd/containerd"
-	"github.com/containerd/containerd/integration/remote"
-	"github.com/containerd/containerd/namespaces"
-	"github.com/containerd/containerd/plugin"
+	containerd "github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/defaults"
+	"github.com/containerd/containerd/v2/integration/remote"
+	"github.com/containerd/containerd/v2/pkg/namespaces"
+	"github.com/containerd/containerd/v2/plugins"
+	"github.com/containerd/containerd/v2/version"
+	"github.com/containerd/log"
 	metrics "github.com/docker/go-metrics"
-	"github.com/sirupsen/logrus"
-	"github.com/urfave/cli"
+	"github.com/urfave/cli/v3"
 )
 
 var (
@@ -61,6 +63,27 @@ func init() {
 	// set higher ulimits
 	if err := setRlimit(); err != nil {
 		panic(err)
+	}
+
+	cli.VersionPrinter = func(cmd *cli.Command) {
+		_, _ = fmt.Fprintln(cmd.Root().Writer, cmd.Name, version.Package, cmd.Version)
+	}
+
+	// Override the default flag descriptions for '--version' and '--help'
+	// to align with other flags and start with uppercase.
+	cli.VersionFlag = &cli.BoolFlag{
+		Name:    "version",
+		Aliases: []string{"v"},
+		Usage:   "Print the version",
+
+		HideDefault: true,
+	}
+	cli.HelpFlag = &cli.BoolFlag{
+		Name:    "help",
+		Aliases: []string{"h"},
+		Usage:   "Show help",
+
+		HideDefault: true,
 	}
 }
 
@@ -120,98 +143,111 @@ func main() {
 	// more power!
 	runtime.GOMAXPROCS(runtime.NumCPU())
 
-	app := cli.NewApp()
-	app.Name = "containerd-stress"
-	app.Description = "stress test a containerd daemon"
-	app.Flags = []cli.Flag{
-		cli.BoolFlag{
-			Name:  "debug",
-			Usage: "Set debug output in the logs",
+	ctx := context.Background()
+	app := &cli.Command{
+		Name:        "containerd-stress",
+		Description: "stress test a containerd daemon",
+		Version:     version.Version,
+		Flags: []cli.Flag{
+			&cli.BoolFlag{
+				Name:  "debug",
+				Usage: "Set debug output in the logs",
+			},
+			&cli.StringFlag{
+				Name:    "address",
+				Aliases: []string{"a"},
+				Value:   defaults.DefaultAddress,
+				Usage:   "Path to the containerd socket",
+			},
+			&cli.IntFlag{
+				Name:    "concurrent",
+				Aliases: []string{"c"},
+				Value:   1,
+				Usage:   "Set the concurrency of the stress test",
+			},
+			&cli.BoolFlag{
+				Name:  "cri",
+				Usage: "Utilize CRI to create pods for the stress test. This requires a runtime that matches CRI runtime handler. Example: --runtime runc",
+			},
+			&cli.DurationFlag{
+				Name:    "duration",
+				Aliases: []string{"d"},
+				Value:   1 * time.Minute,
+				Usage:   "Set the duration of the stress test",
+			},
+			&cli.BoolFlag{
+				Name:  "exec",
+				Usage: "Add execs to the stress tests (non-CRI only)",
+			},
+			&cli.StringFlag{
+				Name:    "image",
+				Aliases: []string{"i"},
+				Value:   "docker.io/library/alpine:latest",
+				Usage:   "Image to be utilized for testing",
+			},
+			&cli.BoolFlag{
+				Name:    "json",
+				Aliases: []string{"j"},
+				Usage:   "Output results in json format",
+			},
+			&cli.StringFlag{
+				Name:    "metrics",
+				Aliases: []string{"m"},
+				Usage:   "Address to serve the metrics API",
+			},
+			&cli.StringFlag{
+				Name:  "runtime",
+				Usage: "Set the runtime to stress test",
+				Value: plugins.RuntimeRuncV2,
+			},
+			&cli.StringFlag{
+				Name:  "snapshotter",
+				Usage: "Set the snapshotter to use",
+				Value: "overlayfs",
+			},
 		},
-		cli.StringFlag{
-			Name:  "address,a",
-			Value: "/run/containerd/containerd.sock",
-			Usage: "Path to the containerd socket",
+		Before: func(ctx context.Context, cmd *cli.Command) (context.Context, error) {
+			if cmd.Bool("json") {
+				if err := log.SetLevel(log.WarnLevel); err != nil {
+					return ctx, err
+				}
+			}
+			if cmd.Bool("debug") {
+				if err := log.SetLevel(log.DebugLevel); err != nil {
+					return ctx, err
+				}
+			}
+			return ctx, nil
 		},
-		cli.IntFlag{
-			Name:  "concurrent,c",
-			Value: 1,
-			Usage: "Set the concurrency of the stress test",
+		Commands: []*cli.Command{
+			densityCommand,
 		},
-		cli.BoolFlag{
-			Name:  "cri",
-			Usage: "Utilize CRI to create pods for the stress test. This requires a runtime that matches CRI runtime handler. Example: --runtime runc",
-		},
-		cli.DurationFlag{
-			Name:  "duration,d",
-			Value: 1 * time.Minute,
-			Usage: "Set the duration of the stress test",
-		},
-		cli.BoolFlag{
-			Name:  "exec",
-			Usage: "Add execs to the stress tests (non-CRI only)",
-		},
-		cli.StringFlag{
-			Name:  "image,i",
-			Value: "docker.io/library/alpine:latest",
-			Usage: "Image to be utilized for testing",
-		},
-		cli.BoolFlag{
-			Name:  "json,j",
-			Usage: "Output results in json format",
-		},
-		cli.StringFlag{
-			Name:  "metrics,m",
-			Usage: "Address to serve the metrics API",
-		},
-		cli.StringFlag{
-			Name:  "runtime",
-			Usage: "Set the runtime to stress test",
-			Value: plugin.RuntimeRuncV2,
-		},
-		cli.StringFlag{
-			Name:  "snapshotter",
-			Usage: "Set the snapshotter to use",
-			Value: "overlayfs",
-		},
-	}
-	app.Before = func(context *cli.Context) error {
-		if context.GlobalBool("json") {
-			logrus.SetLevel(logrus.WarnLevel)
-		}
-		if context.GlobalBool("debug") {
-			logrus.SetLevel(logrus.DebugLevel)
-		}
-		return nil
-	}
-	app.Commands = []cli.Command{
-		densityCommand,
-	}
-	app.Action = func(context *cli.Context) error {
-		config := config{
-			Address:     context.GlobalString("address"),
-			Duration:    context.GlobalDuration("duration"),
-			Concurrency: context.GlobalInt("concurrent"),
-			CRI:         context.GlobalBool("cri"),
-			Exec:        context.GlobalBool("exec"),
-			Image:       context.GlobalString("image"),
-			JSON:        context.GlobalBool("json"),
-			Metrics:     context.GlobalString("metrics"),
-			Runtime:     context.GlobalString("runtime"),
-			Snapshotter: context.GlobalString("snapshotter"),
-		}
-		if config.Metrics != "" {
-			return serve(config)
-		}
+		Action: func(ctx context.Context, cmd *cli.Command) error {
+			cfg := config{
+				Address:     cmd.String("address"),
+				Duration:    cmd.Duration("duration"),
+				Concurrency: cmd.Int("concurrent"),
+				CRI:         cmd.Bool("cri"),
+				Exec:        cmd.Bool("exec"),
+				Image:       cmd.String("image"),
+				JSON:        cmd.Bool("json"),
+				Metrics:     cmd.String("metrics"),
+				Runtime:     cmd.String("runtime"),
+				Snapshotter: cmd.String("snapshotter"),
+			}
+			if cfg.Metrics != "" {
+				return serve(cfg)
+			}
 
-		if config.CRI {
-			return criTest(config)
-		}
+			if cfg.CRI {
+				return criTest(cfg)
+			}
 
-		return test(config)
+			return test(cfg)
+		},
 	}
-	if err := app.Run(os.Args); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+	if err := app.Run(ctx, os.Args); err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, "containerd-stress:", err)
 		os.Exit(1)
 	}
 }
@@ -241,7 +277,7 @@ func serve(c config) error {
 			ReadHeaderTimeout: 5 * time.Minute, // "G112: Potential Slowloris Attack (gosec)"; not a real concern for our use, so setting a long timeout.
 		}
 		if err := srv.ListenAndServe(); err != nil {
-			logrus.WithError(err).Error("listen and serve")
+			log.L.WithError(err).Error("listen and serve")
 		}
 	}()
 	checkBinarySizes()
@@ -255,16 +291,20 @@ func serve(c config) error {
 
 func criTest(c config) error {
 	var (
-		timeout     = 1 * time.Minute
-		wg          sync.WaitGroup
-		ctx         = namespaces.WithNamespace(context.Background(), stressNs)
-		criEndpoint = "unix:///run/containerd/containerd.sock"
+		timeout = 1 * time.Minute
+		wg      sync.WaitGroup
+		ctx     = namespaces.WithNamespace(context.Background(), stressNs)
 	)
 
-	client, err := remote.NewRuntimeService(criEndpoint, timeout)
+	client, err := remote.NewRuntimeService(c.Address, timeout)
 	if err != nil {
 		return fmt.Errorf("failed to create runtime service: %w", err)
 	}
+	defer func() {
+		if err := client.Close(context.Background()); err != nil {
+			log.L.WithError(err).Warn("failed to close CRI runtime client")
+		}
+	}()
 
 	if err := criCleanup(ctx, client); err != nil {
 		return err
@@ -279,7 +319,7 @@ func criTest(c config) error {
 	}()
 
 	// get runtime version:
-	version, err := client.Version("")
+	ver, err := client.Version("")
 	if err != nil {
 		return fmt.Errorf("failed to get runtime version: %w", err)
 	}
@@ -287,7 +327,7 @@ func criTest(c config) error {
 		workers []worker
 		r       = &run{}
 	)
-	logrus.Info("starting stress test run...")
+	log.L.Info("starting stress test run...")
 	// create the workers along with their spec
 	for i := 0; i < c.Concurrency; i++ {
 		wg.Add(1)
@@ -295,7 +335,7 @@ func criTest(c config) error {
 			id:             i,
 			wg:             &wg,
 			client:         client,
-			commit:         fmt.Sprintf("%s-%s", version.RuntimeName, version.RuntimeVersion),
+			commit:         fmt.Sprintf("%s-%s", ver.RuntimeName, ver.RuntimeVersion),
 			runtimeHandler: c.Runtime,
 			snapshotter:    c.Snapshotter,
 		}
@@ -312,9 +352,9 @@ func criTest(c config) error {
 	r.end()
 
 	results := r.gather(workers)
-	logrus.Infof("ending test run in %0.3f seconds", results.Seconds)
+	log.L.Infof("ending test run in %0.3f seconds", results.Seconds)
 
-	logrus.WithField("failures", r.failures).Infof(
+	log.L.WithField("failures", r.failures).Infof(
 		"create/start/delete %d containers in %0.3f seconds (%0.3f c/sec) or (%0.3f sec/c)",
 		results.Total,
 		results.Seconds,
@@ -345,7 +385,7 @@ func test(c config) error {
 		return err
 	}
 
-	logrus.Infof("pulling %s", c.Image)
+	log.L.Infof("pulling %s", c.Image)
 	image, err := client.Pull(ctx, c.Image, containerd.WithPullUnpack, containerd.WithPullSnapshotter(c.Snapshotter))
 	if err != nil {
 		return err
@@ -367,7 +407,7 @@ func test(c config) error {
 		workers []worker
 		r       = &run{}
 	)
-	logrus.Info("starting stress test run...")
+	log.L.Info("starting stress test run...")
 	// create the workers along with their spec
 	for i := 0; i < c.Concurrency; i++ {
 		wg.Add(1)
@@ -410,13 +450,13 @@ func test(c config) error {
 	r.end()
 
 	results := r.gather(workers)
-	if c.Exec {
+	if c.Exec && exec != nil {
 		results.ExecTotal = exec.count
 		results.ExecFailures = exec.failures
 	}
-	logrus.Infof("ending test run in %0.3f seconds", results.Seconds)
+	log.L.Infof("ending test run in %0.3f seconds", results.Seconds)
 
-	logrus.WithField("failures", r.failures).Infof(
+	log.L.WithField("failures", r.failures).Infof(
 		"create/start/delete %d containers in %0.3f seconds (%0.3f c/sec) or (%0.3f sec/c)",
 		results.Total,
 		results.Seconds,
@@ -440,10 +480,10 @@ func cleanup(ctx context.Context, client *containerd.Client) error {
 	for _, c := range containers {
 		task, err := c.Task(ctx, nil)
 		if err == nil {
-			task.Delete(ctx, containerd.WithProcessKill)
+			_, _ = task.Delete(ctx, containerd.WithProcessKill)
 		}
 		if err := c.Delete(ctx, containerd.WithSnapshotCleanup); err != nil {
-			if derr := c.Delete(ctx); derr == nil {
+			if dErr := c.Delete(ctx); dErr == nil {
 				continue
 			}
 			return err

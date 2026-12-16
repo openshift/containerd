@@ -52,32 +52,32 @@ func getTestImage() (string, error) {
 
 	switch buildNum {
 	case osversion.RS1:
-		return "mcr.microsoft.com/windows/nanoserver:sac2016", nil
+		return "ghcr.io/containerd/windows/nanoserver:sac2016", nil
 	case osversion.RS3:
-		return "mcr.microsoft.com/windows/nanoserver:1709", nil
+		return "ghcr.io/containerd/windows/nanoserver:1709", nil
 	case osversion.RS4:
-		return "mcr.microsoft.com/windows/nanoserver:1803", nil
+		return "ghcr.io/containerd/windows/nanoserver:1803", nil
 	case osversion.RS5:
-		return "mcr.microsoft.com/windows/nanoserver:1809", nil
+		return "ghcr.io/containerd/windows/nanoserver:1809", nil
 	case osversion.V19H1:
-		return "mcr.microsoft.com/windows/nanoserver:1903", nil
+		return "ghcr.io/containerd/windows/nanoserver:1903", nil
 	case osversion.V19H2:
-		return "mcr.microsoft.com/windows/nanoserver:1909", nil
+		return "ghcr.io/containerd/windows/nanoserver:1909", nil
 	case osversion.V20H1:
-		return "mcr.microsoft.com/windows/nanoserver:2004", nil
+		return "ghcr.io/containerd/windows/nanoserver:2004", nil
 	case osversion.V20H2:
-		return "mcr.microsoft.com/windows/nanoserver:20H2", nil
+		return "ghcr.io/containerd/windows/nanoserver:20H2", nil
 	case osversion.V21H2Server:
-		return "mcr.microsoft.com/windows/nanoserver:ltsc2022", nil
+		return "ghcr.io/containerd/windows/nanoserver:ltsc2022", nil
 	default:
 		// Due to some efforts in improving down-level compatibility for Windows containers (see
 		// https://techcommunity.microsoft.com/t5/containers/windows-server-2022-and-beyond-for-containers/ba-p/2712487)
 		// the ltsc2022 image should continue to work on builds ws2022 and onwards (Windows 11 for example). With this in mind,
 		// if there's no mapping for the host build just use the Windows Server 2022 image.
 		if buildNum > osversion.V21H2Server {
-			return "mcr.microsoft.com/windows/nanoserver:ltsc2022", nil
+			return "ghcr.io/containerd/windows/nanoserver:ltsc2022", nil
 		}
-		return "", fmt.Errorf("No test image defined for Windows build version: %s", b)
+		return "", fmt.Errorf("no test image defined for Windows build version: %s", b)
 	}
 }
 
@@ -123,14 +123,14 @@ func TestSandboxRemoveWithoutIPLeakage(t *testing.T) {
 		data, err := io.ReadAll(f)
 		require.NoError(t, err)
 
-		var jsonData map[string]interface{}
+		var jsonData map[string]any
 		err = json.Unmarshal(data, &jsonData)
 		require.NoError(t, err)
 
-		walkJSON := func(initial map[string]interface{}, elementNames ...string) map[string]interface{} {
+		walkJSON := func(initial map[string]any, elementNames ...string) map[string]any {
 			element := initial
 			for _, name := range elementNames {
-				element = element[name].(map[string]interface{})
+				element = element[name].(map[string]any)
 			}
 
 			return element
@@ -139,12 +139,12 @@ func TestSandboxRemoveWithoutIPLeakage(t *testing.T) {
 		pools := walkJSON(jsonData, "IPAM", "AddressSpaces", "local", "Pools")
 
 		ipAddr := net.ParseIP(ip)
-		var ipPool map[string]interface{}
+		var ipPool map[string]any
 		for poolID, pool := range pools {
 			// Each pool will contain its key as its subnet.
 			_, ipnet, _ := net.ParseCIDR(poolID)
 			if ipnet.Contains(ipAddr) {
-				ipPool = pool.(map[string]interface{})
+				ipPool = pool.(map[string]any)
 				break
 			}
 		}
@@ -152,7 +152,7 @@ func TestSandboxRemoveWithoutIPLeakage(t *testing.T) {
 		// Search in the IP Pool and see if it's in use or not.
 		for address, details := range walkJSON(ipPool, "Addresses") {
 			if address == ip {
-				d := details.(map[string]interface{})
+				d := details.(map[string]any)
 				return d["InUse"].(bool)
 			}
 		}
@@ -240,10 +240,11 @@ func TestCreateContainer(t *testing.T) {
 	if err != nil {
 		t.Skip("skipping test, error: ", err)
 	}
-	client, err := RawRuntimeClient()
+	client, conn, err := RawRuntimeClient()
 	require.NoError(t, err, "failed to get raw grpc runtime service client")
+	t.Cleanup(func() { _ = conn.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(func() { cancel() })
+	t.Cleanup(cancel)
 
 	t.Log("Create a pod sandbox")
 	sbConfig := &runtime.PodSandboxConfig{

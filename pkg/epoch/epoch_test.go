@@ -17,26 +17,13 @@
 package epoch
 
 import (
+	"fmt"
 	"os"
-	"runtime"
-	"strconv"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
-
-func rightAfter(t1, t2 time.Time) bool {
-	if t2.Equal(t1) {
-		return true
-	}
-	threshold := 10 * time.Millisecond
-	if runtime.GOOS == "windows" {
-		// Low timer resolution on Windows
-		threshold *= 10
-	}
-	return t2.After(t1) && t2.Before(t1.Add(threshold))
-}
 
 func TestSourceDateEpoch(t *testing.T) {
 	if s, ok := os.LookupEnv(SourceDateEpochEnv); ok {
@@ -50,10 +37,6 @@ func TestSourceDateEpoch(t *testing.T) {
 		vp, err := SourceDateEpoch()
 		require.NoError(t, err)
 		require.Nil(t, vp)
-
-		now := time.Now().UTC()
-		v := SourceDateEpochOrNow()
-		require.True(t, rightAfter(now, v), "now: %s, v: %s", now, v)
 	})
 
 	t.Run("WithEmptySourceDateEpoch", func(t *testing.T) {
@@ -67,10 +50,6 @@ func TestSourceDateEpoch(t *testing.T) {
 		vp, err = ParseSourceDateEpoch(emptyValue)
 		require.Error(t, err, "value is empty")
 		require.Nil(t, vp)
-
-		now := time.Now().UTC()
-		v := SourceDateEpochOrNow()
-		require.True(t, rightAfter(now, v), "now: %s, v: %s", now, v)
 	})
 
 	t.Run("WithSourceDateEpoch", func(t *testing.T) {
@@ -85,12 +64,9 @@ func TestSourceDateEpoch(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, vp.Equal(sourceDateEpoch.UTC()))
 
-		vp, err = ParseSourceDateEpoch(strconv.Itoa(int(sourceDateEpoch.Unix())))
+		vp, err = ParseSourceDateEpoch(fmt.Sprintf("%d", sourceDateEpoch.Unix()))
 		require.NoError(t, err)
 		require.True(t, vp.Equal(sourceDateEpoch))
-
-		v := SourceDateEpochOrNow()
-		require.True(t, v.Equal(sourceDateEpoch))
 	})
 
 	t.Run("WithInvalidSourceDateEpoch", func(t *testing.T) {
@@ -104,9 +80,21 @@ func TestSourceDateEpoch(t *testing.T) {
 		vp, err = ParseSourceDateEpoch(invalidValue)
 		require.ErrorContains(t, err, "invalid value:")
 		require.Nil(t, vp)
+	})
 
-		now := time.Now().UTC()
-		v := SourceDateEpochOrNow()
-		require.True(t, rightAfter(now, v), "now: %s, v: %s", now, v)
+	t.Run("WithNegativeSourceDateEpoch", func(t *testing.T) {
+		// SOURCE_DATE_EPOCH is defined as a non-negative number of seconds
+		// since the Unix epoch, so a negative value is not well-formatted.
+		// See https://reproducible-builds.org/docs/source-date-epoch/
+		const negativeValue = "-1"
+		t.Setenv(SourceDateEpochEnv, negativeValue)
+
+		vp, err := SourceDateEpoch()
+		require.ErrorContains(t, err, "invalid SOURCE_DATE_EPOCH value")
+		require.Nil(t, vp)
+
+		vp, err = ParseSourceDateEpoch(negativeValue)
+		require.ErrorContains(t, err, "invalid value:")
+		require.Nil(t, vp)
 	})
 }

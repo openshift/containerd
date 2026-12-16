@@ -17,56 +17,61 @@
 package run
 
 import (
-	gocontext "context"
+	"context"
 	"errors"
 	"strings"
 
 	"github.com/Microsoft/hcsshim/cmd/containerd-shim-runhcs-v1/options"
 	"github.com/containerd/console"
-	"github.com/containerd/containerd"
-	"github.com/containerd/containerd/cmd/ctr/commands"
-	"github.com/containerd/containerd/oci"
-	"github.com/containerd/containerd/pkg/netns"
-	"github.com/containerd/containerd/snapshots"
+	containerd "github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/cmd/ctr/commands"
+	"github.com/containerd/containerd/v2/core/diff"
+	"github.com/containerd/containerd/v2/core/snapshots"
+	"github.com/containerd/containerd/v2/pkg/netns"
+	"github.com/containerd/containerd/v2/pkg/oci"
+	"github.com/containerd/log"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
-	"github.com/sirupsen/logrus"
-	"github.com/urfave/cli"
+	"github.com/urfave/cli/v3"
 )
 
 var platformRunFlags = []cli.Flag{
-	cli.BoolFlag{
+	&cli.BoolFlag{
 		Name:  "isolated",
 		Usage: "Run the container with vm isolation",
+	},
+	&cli.BoolFlag{
+		Name:  "scrub-logs",
+		Usage: "Scrub sensitive information from the shim logs (Windows only)",
 	},
 }
 
 // NewContainer creates a new container
-func NewContainer(ctx gocontext.Context, client *containerd.Client, context *cli.Context) (containerd.Container, error) {
+func NewContainer(ctx context.Context, client *containerd.Client, cmd *cli.Command) (containerd.Container, error) {
 	var (
 		id    string
 		opts  []oci.SpecOpts
 		cOpts []containerd.NewContainerOpts
 		spec  containerd.NewContainerOpts
 
-		config = context.IsSet("config")
+		config = cmd.IsSet("config")
 	)
 
-	if sandbox := context.String("sandbox"); sandbox != "" {
+	if sandbox := cmd.String("sandbox"); sandbox != "" {
 		cOpts = append(cOpts, containerd.WithSandbox(sandbox))
 	}
 
 	if config {
-		id = context.Args().First()
-		opts = append(opts, oci.WithSpecFromFile(context.String("config")))
-		cOpts = append(cOpts, containerd.WithContainerLabels(commands.LabelArgs(context.StringSlice("label"))))
+		id = cmd.Args().First()
+		opts = append(opts, oci.WithSpecFromFile(cmd.String("config")))
+		cOpts = append(cOpts, containerd.WithContainerLabels(commands.LabelArgs(cmd.StringSlice("label"))))
 	} else {
 		var (
-			ref  = context.Args().First()
-			args = context.Args()[2:]
+			ref  = cmd.Args().First()
+			args = cmd.Args().Slice()[2:]
 		)
 
-		id = context.Args().Get(1)
-		snapshotter := context.String("snapshotter")
+		id = cmd.Args().Get(1)
+		snapshotter := cmd.String("snapshotter")
 		if snapshotter == "windows-lcow" {
 			opts = append(opts, oci.WithDefaultSpecForPlatform("linux/amd64"))
 			// Clear the rootfs section.
@@ -76,11 +81,11 @@ func NewContainer(ctx gocontext.Context, client *containerd.Client, context *cli
 			opts = append(opts, oci.WithWindowNetworksAllowUnqualifiedDNSQuery())
 			opts = append(opts, oci.WithWindowsIgnoreFlushesDuringBoot())
 		}
-		if ef := context.String("env-file"); ef != "" {
+		if ef := cmd.String("env-file"); ef != "" {
 			opts = append(opts, oci.WithEnvFile(ef))
 		}
-		opts = append(opts, oci.WithEnv(context.StringSlice("env")))
-		opts = append(opts, withMounts(context))
+		opts = append(opts, oci.WithEnv(cmd.StringSlice("env")))
+		opts = append(opts, withMounts(cmd))
 
 		image, err := client.GetImage(ctx, ref)
 		if err != nil {
@@ -91,12 +96,12 @@ func NewContainer(ctx gocontext.Context, client *containerd.Client, context *cli
 			return nil, err
 		}
 		if !unpacked {
-			if err := image.Unpack(ctx, snapshotter); err != nil {
+			if err := image.Unpack(ctx, snapshotter, containerd.WithUnpackApplyOpts(diff.WithSyncFs(cmd.Bool("sync-fs")))); err != nil {
 				return nil, err
 			}
 		}
 		opts = append(opts, oci.WithImageConfig(image))
-		labels := buildLabels(commands.LabelArgs(context.StringSlice("label")), image.Labels())
+		labels := buildLabels(commands.LabelArgs(cmd.StringSlice("label")), image.Labels())
 		cOpts = append(cOpts,
 			containerd.WithImage(image),
 			containerd.WithImageConfigLabels(image),
@@ -104,60 +109,59 @@ func NewContainer(ctx gocontext.Context, client *containerd.Client, context *cli
 			containerd.WithNewSnapshot(
 				id,
 				image,
-				snapshots.WithLabels(commands.LabelArgs(context.StringSlice("snapshotter-label")))),
+				snapshots.WithLabels(commands.LabelArgs(cmd.StringSlice("snapshotter-label")))),
 			containerd.WithAdditionalContainerLabels(labels))
 
 		if len(args) > 0 {
 			opts = append(opts, oci.WithProcessArgs(args...))
 		}
-		if cwd := context.String("cwd"); cwd != "" {
+		if cwd := cmd.String("cwd"); cwd != "" {
 			opts = append(opts, oci.WithProcessCwd(cwd))
 		}
-		if user := context.String("user"); user != "" {
+		if user := cmd.String("user"); user != "" {
 			opts = append(opts, oci.WithUser(user))
 		}
-		if context.Bool("tty") {
+		if cmd.Bool("tty") {
 			opts = append(opts, oci.WithTTY)
 
 			con := console.Current()
 			size, err := con.Size()
+			_ = con.Close()
 			if err != nil {
-				logrus.WithError(err).Error("console size")
+				log.L.WithError(err).Error("console size")
 			}
 			opts = append(opts, oci.WithTTYSize(int(size.Width), int(size.Height)))
 		}
-		if context.Bool("net-host") {
-			return nil, errors.New("Cannot use host mode networking with Windows containers")
+		if cmd.Bool("net-host") {
+			return nil, errors.New("cannot use host mode networking with Windows containers")
 		}
-		if context.Bool("cni") {
+		if cmd.Bool("cni") {
 			ns, err := netns.NewNetNS("")
 			if err != nil {
 				return nil, err
 			}
 			opts = append(opts, oci.WithWindowsNetworkNamespace(ns.GetPath()))
-			cniMeta := &commands.NetworkMetaData{EnableCni: true}
-			cOpts = append(cOpts, containerd.WithContainerExtension(commands.CtrCniMetadataExtension, cniMeta))
 		}
-		if context.Bool("isolated") {
+		if cmd.Bool("isolated") {
 			opts = append(opts, oci.WithWindowsHyperV)
 		}
-		limit := context.Uint64("memory-limit")
+		limit := cmd.Uint64("memory-limit")
 		if limit != 0 {
 			opts = append(opts, oci.WithMemoryLimit(limit))
 		}
-		ccount := context.Uint64("cpu-count")
+		ccount := cmd.Uint64("cpu-count")
 		if ccount != 0 {
 			opts = append(opts, oci.WithWindowsCPUCount(ccount))
 		}
-		cshares := context.Uint64("cpu-shares")
+		cshares := cmd.Uint64("cpu-shares")
 		if cshares != 0 {
 			opts = append(opts, oci.WithWindowsCPUShares(uint16(cshares)))
 		}
-		cmax := context.Uint64("cpu-max")
+		cmax := cmd.Uint64("cpu-max")
 		if cmax != 0 {
 			opts = append(opts, oci.WithWindowsCPUMaximum(uint16(cmax)))
 		}
-		for _, dev := range context.StringSlice("device") {
+		for _, dev := range cmd.StringSlice("device") {
 			idType, devID, ok := strings.Cut(dev, "://")
 			if !ok {
 				return nil, errors.New("devices must be in the format IDType://ID")
@@ -169,12 +173,21 @@ func NewContainer(ctx gocontext.Context, client *containerd.Client, context *cli
 		}
 	}
 
-	runtime := context.String("runtime")
-	var runtimeOpts interface{}
+	if cmd.Bool("cni") {
+		cniMeta := &commands.NetworkMetaData{EnableCni: true}
+		cOpts = append(cOpts, containerd.WithContainerExtension(commands.CtrCniMetadataExtension, cniMeta))
+	}
+
+	runtime := cmd.String("runtime")
+	var runtimeOpts any
 	if runtime == "io.containerd.runhcs.v1" {
-		runtimeOpts = &options.Options{
-			Debug: context.GlobalBool("debug"),
+		opts := &options.Options{
+			Debug: cmd.Bool("debug"),
 		}
+		if cmd.IsSet("scrub-logs") {
+			opts.ScrubLogs = new(cmd.Bool("scrub-logs"))
+		}
+		runtimeOpts = opts
 	}
 	cOpts = append(cOpts, containerd.WithRuntime(runtime, runtimeOpts))
 
@@ -186,7 +199,7 @@ func NewContainer(ctx gocontext.Context, client *containerd.Client, context *cli
 	return client.NewContainer(ctx, id, cOpts...)
 }
 
-func getNetNSPath(ctx gocontext.Context, t containerd.Task) (string, error) {
+func getNetNSPath(ctx context.Context, t containerd.Task) (string, error) {
 	s, err := t.Spec(ctx)
 	if err != nil {
 		return "", err

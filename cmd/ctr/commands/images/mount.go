@@ -17,68 +17,89 @@
 package images
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/containerd/platforms"
 	"github.com/opencontainers/image-spec/identity"
-	"github.com/urfave/cli"
+	"github.com/urfave/cli/v3"
 
-	"github.com/containerd/containerd"
-	"github.com/containerd/containerd/cmd/ctr/commands"
-	"github.com/containerd/containerd/errdefs"
-	"github.com/containerd/containerd/leases"
-	"github.com/containerd/containerd/mount"
+	containerd "github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/cmd/ctr/commands"
+	"github.com/containerd/containerd/v2/core/diff"
+	"github.com/containerd/containerd/v2/core/leases"
+	"github.com/containerd/containerd/v2/core/mount"
+	"github.com/containerd/containerd/v2/defaults"
 )
 
-var mountCommand = cli.Command{
+var mountCommand = &cli.Command{
 	Name:      "mount",
 	Usage:     "Mount an image to a target path",
-	ArgsUsage: "[flags] <ref> <target>",
+	ArgsUsage: "[flags] <ref> [<target>]",
 	Description: `Mount an image rootfs to a specified path.
 
 When you are done, use the unmount command.
 `,
 	Flags: append(append(commands.RegistryFlags, append(commands.SnapshotterFlags, commands.LabelFlag)...),
-		cli.BoolFlag{
+		&cli.BoolFlag{
 			Name:  "rw",
 			Usage: "Enable write support on the mount",
 		},
-		cli.StringFlag{
+		&cli.StringFlag{
 			Name:  "platform",
 			Usage: "Mount the image for the specified platform",
-			Value: platforms.Format(platforms.DefaultSpec()), // For 1.7 continue using the old format without os-version included.
+			Value: platforms.DefaultString(),
+		},
+		&cli.BoolFlag{
+			Name:  "sync-fs",
+			Usage: "Synchronize the underlying filesystem containing files when unpack images, false by default",
+		},
+		&cli.DurationFlag{
+			Name:    "expiration",
+			Aliases: []string{"x"},
+			Usage:   "Set the expiration time for the mount and snapshots",
+			Value:   1 * time.Hour,
 		},
 	),
-	Action: func(context *cli.Context) (retErr error) {
+	DisableSliceFlagSeparator: true,
+	Action: func(ctx context.Context, cmd *cli.Command) (retErr error) {
 		var (
-			ref    = context.Args().First()
-			target = context.Args().Get(1)
+			ref    = cmd.Args().First()
+			target = cmd.Args().Get(1)
 		)
 		if ref == "" {
-			return fmt.Errorf("please provide an image reference to mount")
-		}
-		if target == "" {
-			return fmt.Errorf("please provide a target path to mount to")
+			return errors.New("please provide an image reference to mount")
 		}
 
-		client, ctx, cancel, err := commands.NewClient(context)
+		var key string
+		if target == "" {
+			t := time.Now()
+			var b [3]byte
+			rand.Read(b[:])
+			key = fmt.Sprintf("ctr-images-mount-%d-%s", t.Nanosecond(), base64.URLEncoding.EncodeToString(b[:]))
+		} else {
+			key = target
+		}
+
+		client, ctx, cancel, err := commands.NewClient(ctx, cmd)
 		if err != nil {
 			return err
 		}
 		defer cancel()
 
-		snapshotter := context.String("snapshotter")
+		snapshotter := cmd.String("snapshotter")
 		if snapshotter == "" {
-			snapshotter = containerd.DefaultSnapshotter
+			snapshotter = defaults.DefaultSnapshotter
 		}
 
 		ctx, done, err := client.WithLease(ctx,
-			leases.WithID(target),
-			leases.WithExpiration(24*time.Hour),
-			leases.WithLabels(map[string]string{
-				"containerd.io/gc.ref.snapshot." + snapshotter: target,
-			}),
+			leases.WithID(key),
+			leases.WithExpiration(cmd.Duration("expiration")),
 		)
 		if err != nil && !errdefs.IsAlreadyExists(err) {
 			return err
@@ -90,7 +111,7 @@ When you are done, use the unmount command.
 			}
 		}()
 
-		ps := context.String("platform")
+		ps := cmd.String("platform")
 		p, err := platforms.Parse(ps)
 		if err != nil {
 			return fmt.Errorf("unable to parse platform %s: %w", ps, err)
@@ -102,7 +123,7 @@ When you are done, use the unmount command.
 		}
 
 		i := containerd.NewImageWithPlatform(client, img, platforms.Only(p))
-		if err := i.Unpack(ctx, snapshotter); err != nil {
+		if err := i.Unpack(ctx, snapshotter, containerd.WithUnpackApplyOpts(diff.WithSyncFs(cmd.Bool("sync-fs")))); err != nil {
 			return fmt.Errorf("error unpacking image: %w", err)
 		}
 
@@ -116,28 +137,43 @@ When you are done, use the unmount command.
 		s := client.SnapshotService(snapshotter)
 
 		var mounts []mount.Mount
-		if context.Bool("rw") {
-			mounts, err = s.Prepare(ctx, target, chainID)
+		if cmd.Bool("rw") {
+			mounts, err = s.Prepare(ctx, key, chainID)
 		} else {
-			mounts, err = s.View(ctx, target, chainID)
+			mounts, err = s.View(ctx, key, chainID)
 		}
 		if err != nil {
 			if errdefs.IsAlreadyExists(err) {
-				mounts, err = s.Mounts(ctx, target)
+				mounts, err = s.Mounts(ctx, key)
 			}
 			if err != nil {
 				return err
 			}
 		}
 
-		if err := mount.All(mounts, target); err != nil {
-			if err := s.Remove(ctx, target); err != nil && !errdefs.IsNotFound(err) {
-				fmt.Fprintln(context.App.ErrWriter, "Error cleaning up snapshot after mount error:", err)
-			}
-			return err
+		mm := client.MountManager()
+
+		info, err := mm.Activate(ctx, key, mounts, mount.WithTemporary)
+		if err == nil {
+			mounts = info.System
+		} else if !errdefs.IsNotImplemented(err) {
+			return fmt.Errorf("activate error: %w", err)
 		}
 
-		fmt.Fprintln(context.App.Writer, target)
+		if target != "" {
+			if err := mount.All(mounts, target); err != nil {
+				if err := s.Remove(ctx, key); err != nil && !errdefs.IsNotFound(err) {
+					_, _ = fmt.Fprintln(cmd.ErrWriter, "Error cleaning up snapshot after mount error:", err)
+				}
+				return fmt.Errorf("failed to mount %v: %w", mounts, err)
+			}
+		} else if len(mounts) == 1 && mounts[0].Type == "bind" {
+			target = mounts[0].Source
+		} else {
+			return fmt.Errorf("cannot handle returned mounts: %v", mounts)
+		}
+
+		_, _ = fmt.Fprintln(cmd.Writer, target)
 		return nil
 	},
 }

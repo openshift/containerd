@@ -17,6 +17,7 @@
 package content
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -27,24 +28,23 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/containerd/containerd/v2/cmd/ctr/commands"
+	"github.com/containerd/containerd/v2/core/content"
+	"github.com/containerd/containerd/v2/core/remotes"
+	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
 	units "github.com/docker/go-units"
 	digest "github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-	"github.com/urfave/cli"
-
-	"github.com/containerd/containerd/cmd/ctr/commands"
-	"github.com/containerd/containerd/content"
-	"github.com/containerd/containerd/errdefs"
-	"github.com/containerd/containerd/remotes"
+	"github.com/urfave/cli/v3"
 )
 
 var (
 	// Command is the cli command for managing content
-	Command = cli.Command{
+	Command = &cli.Command{
 		Name:  "content",
 		Usage: "Manage content",
-		Subcommands: cli.Commands{
+		Commands: []*cli.Command{
 			activeIngestCommand,
 			deleteCommand,
 			editCommand,
@@ -58,19 +58,20 @@ var (
 			setLabelsCommand,
 			pruneCommand,
 		},
+		DisableSliceFlagSeparator: true,
 	}
 
-	getCommand = cli.Command{
+	getCommand = &cli.Command{
 		Name:        "get",
 		Usage:       "Get the data for an object",
 		ArgsUsage:   "[<digest>, ...]",
 		Description: "display the image object",
-		Action: func(context *cli.Context) error {
-			dgst, err := digest.Parse(context.Args().First())
+		Action: func(ctx context.Context, cmd *cli.Command) error {
+			dgst, err := digest.Parse(cmd.Args().First())
 			if err != nil {
 				return err
 			}
-			client, ctx, cancel, err := commands.NewClient(context)
+			client, ctx, cancel, err := commands.NewClient(ctx, cmd)
 			if err != nil {
 				return err
 			}
@@ -87,28 +88,30 @@ var (
 			_, err = io.CopyBuffer(os.Stdout, content.NewReader(ra), buf)
 			return err
 		},
+		DisableSliceFlagSeparator: true,
 	}
 
-	ingestCommand = cli.Command{
+	ingestCommand = &cli.Command{
 		Name:        "ingest",
 		Usage:       "Accept content into the store",
 		ArgsUsage:   "[flags] <key>",
 		Description: "ingest objects into the local content store",
 		Flags: []cli.Flag{
-			cli.Int64Flag{
+			&cli.Int64Flag{
 				Name:  "expected-size",
 				Usage: "Validate against provided size",
 			},
-			cli.StringFlag{
+			&cli.StringFlag{
 				Name:  "expected-digest",
 				Usage: "Verify content against expected digest",
 			},
 		},
-		Action: func(context *cli.Context) error {
+		DisableSliceFlagSeparator: true,
+		Action: func(ctx context.Context, cmd *cli.Command) error {
 			var (
-				ref            = context.Args().First()
-				expectedSize   = context.Int64("expected-size")
-				expectedDigest = digest.Digest(context.String("expected-digest"))
+				ref            = cmd.Args().First()
+				expectedSize   = cmd.Int64("expected-size")
+				expectedDigest = digest.Digest(cmd.String("expected-digest"))
 			)
 			if err := expectedDigest.Validate(); expectedDigest != "" && err != nil {
 				return err
@@ -116,7 +119,7 @@ var (
 			if ref == "" {
 				return errors.New("must specify a transaction reference")
 			}
-			client, ctx, cancel, err := commands.NewClient(context)
+			client, ctx, cancel, err := commands.NewClient(ctx, cmd)
 			if err != nil {
 				return err
 			}
@@ -131,26 +134,28 @@ var (
 		},
 	}
 
-	activeIngestCommand = cli.Command{
+	activeIngestCommand = &cli.Command{
 		Name:        "active",
 		Usage:       "Display active transfers",
 		ArgsUsage:   "[flags] [<regexp>]",
 		Description: "display the ongoing transfers",
 		Flags: []cli.Flag{
-			cli.DurationFlag{
-				Name:   "timeout, t",
-				Usage:  "Total timeout for fetch",
-				EnvVar: "CONTAINERD_FETCH_TIMEOUT",
+			&cli.DurationFlag{
+				Name:    "timeout",
+				Aliases: []string{"t"},
+				Usage:   "Total timeout for fetch",
+				Sources: cli.EnvVars("CONTAINERD_FETCH_TIMEOUT"),
 			},
-			cli.StringFlag{
+			&cli.StringFlag{
 				Name:  "root",
 				Usage: "Path to content store root",
 				Value: "/tmp/content", // TODO(stevvooe): for now, just use the PWD/.content
 			},
 		},
-		Action: func(context *cli.Context) error {
-			match := context.Args().First()
-			client, ctx, cancel, err := commands.NewClient(context)
+		DisableSliceFlagSeparator: true,
+		Action: func(ctx context.Context, cmd *cli.Command) error {
+			match := cmd.Args().First()
+			client, ctx, cancel, err := commands.NewClient(ctx, cmd)
 			if err != nil {
 				return err
 			}
@@ -173,24 +178,26 @@ var (
 		},
 	}
 
-	listCommand = cli.Command{
+	listCommand = &cli.Command{
 		Name:        "list",
 		Aliases:     []string{"ls"},
 		Usage:       "List all blobs in the store",
 		ArgsUsage:   "[flags]",
 		Description: "list blobs in the content store",
 		Flags: []cli.Flag{
-			cli.BoolFlag{
-				Name:  "quiet, q",
-				Usage: "Print only the blob digest",
+			&cli.BoolFlag{
+				Name:    "quiet",
+				Aliases: []string{"q"},
+				Usage:   "Print only the blob digest",
 			},
 		},
-		Action: func(context *cli.Context) error {
+		DisableSliceFlagSeparator: true,
+		Action: func(ctx context.Context, cmd *cli.Command) error {
 			var (
-				quiet = context.Bool("quiet")
-				args  = []string(context.Args())
+				quiet = cmd.Bool("quiet")
+				args  = cmd.Args().Slice()
 			)
-			client, ctx, cancel, err := commands.NewClient(context)
+			client, ctx, cancel, err := commands.NewClient(ctx, cmd)
 			if err != nil {
 				return err
 			}
@@ -233,14 +240,14 @@ var (
 		},
 	}
 
-	setLabelsCommand = cli.Command{
+	setLabelsCommand = &cli.Command{
 		Name:        "label",
 		Usage:       "Add labels to content",
 		ArgsUsage:   "<digest> [<label>=<value> ...]",
 		Description: "labels blobs in the content store",
-		Action: func(context *cli.Context) error {
-			object, labels := commands.ObjectWithLabelArgs(context)
-			client, ctx, cancel, err := commands.NewClient(context)
+		Action: func(ctx context.Context, cmd *cli.Command) error {
+			object, labels := commands.ObjectWithLabelArgs(cmd)
+			client, ctx, cancel, err := commands.NewClient(ctx, cmd)
 			if err != nil {
 				return err
 			}
@@ -285,28 +292,30 @@ var (
 
 			return nil
 		},
+		DisableSliceFlagSeparator: true,
 	}
 
-	editCommand = cli.Command{
+	editCommand = &cli.Command{
 		Name:        "edit",
 		Usage:       "Edit a blob and return a new digest",
 		ArgsUsage:   "[flags] <digest>",
 		Description: "edit a blob and return a new digest",
 		Flags: []cli.Flag{
-			cli.StringFlag{
+			&cli.StringFlag{
 				Name:  "validate",
 				Usage: "Validate the result against a format (json, mediatype, etc.)",
 			},
-			cli.StringFlag{
-				Name:   "editor",
-				Usage:  "Select editor (vim, emacs, etc.)",
-				EnvVar: "EDITOR",
+			&cli.StringFlag{
+				Name:    "editor",
+				Usage:   "Select editor (vim, emacs, etc.)",
+				Sources: cli.EnvVars("EDITOR"),
 			},
 		},
-		Action: func(context *cli.Context) error {
+		DisableSliceFlagSeparator: true,
+		Action: func(ctx context.Context, cmd *cli.Command) error {
 			var (
-				validate = context.String("validate")
-				object   = context.Args().First()
+				validate = cmd.String("validate")
+				object   = cmd.Args().First()
 			)
 
 			if validate != "" {
@@ -320,7 +329,7 @@ var (
 			if err != nil {
 				return err
 			}
-			client, ctx, cancel, err := commands.NewClient(context)
+			client, ctx, cancel, err := commands.NewClient(ctx, cmd)
 			if err != nil {
 				return err
 			}
@@ -332,7 +341,7 @@ var (
 			}
 			defer ra.Close()
 
-			nrc, err := edit(context, content.NewReader(ra))
+			nrc, err := edit(cmd.String("editor"), content.NewReader(ra))
 			if err != nil {
 				return err
 			}
@@ -356,19 +365,19 @@ var (
 		},
 	}
 
-	deleteCommand = cli.Command{
+	deleteCommand = &cli.Command{
 		Name:      "delete",
 		Aliases:   []string{"del", "remove", "rm"},
 		Usage:     "Permanently delete one or more blobs",
 		ArgsUsage: "[<digest>, ...]",
 		Description: `Delete one or more blobs permanently. Successfully deleted
 	blobs are printed to stdout.`,
-		Action: func(context *cli.Context) error {
+		Action: func(ctx context.Context, cmd *cli.Command) error {
 			var (
-				args      = []string(context.Args())
+				args      = cmd.Args().Slice()
 				exitError error
 			)
-			client, ctx, cancel, err := commands.NewClient(context)
+			client, ctx, cancel, err := commands.NewClient(ctx, cmd)
 			if err != nil {
 				return err
 			}
@@ -400,29 +409,28 @@ var (
 
 			return exitError
 		},
+		DisableSliceFlagSeparator: true,
 	}
 
 	// TODO(stevvooe): Create "multi-fetch" mode that just takes a remote
 	// then receives object/hint lines on stdin, returning content as
 	// needed.
-	fetchObjectCommand = cli.Command{
+	fetchObjectCommand = &cli.Command{
 		Name:        "fetch-object",
 		Usage:       "Retrieve objects from a remote",
 		ArgsUsage:   "[flags] <remote> <object> [<hint>, ...]",
 		Description: `Fetch objects by identifier from a remote.`,
 		Flags:       commands.RegistryFlags,
-		Action: func(context *cli.Context) error {
-			var (
-				ref = context.Args().First()
-			)
-			ctx, cancel := commands.AppContext(context)
+		Action: func(ctx context.Context, cmd *cli.Command) error {
+			ctx, cancel := commands.AppContext(ctx, cmd)
 			defer cancel()
 
-			resolver, err := commands.GetResolver(ctx, context)
+			resolver, err := commands.GetResolver(ctx, cmd)
 			if err != nil {
 				return err
 			}
 
+			ref := cmd.Args().First()
 			ctx = log.WithLogger(ctx, log.G(ctx).WithField("ref", ref))
 
 			log.G(ctx).Tracef("resolving")
@@ -445,30 +453,35 @@ var (
 			_, err = io.Copy(os.Stdout, rc)
 			return err
 		},
+		DisableSliceFlagSeparator: true,
 	}
 
-	fetchBlobCommand = cli.Command{
+	fetchBlobCommand = &cli.Command{
 		Name:        "fetch-blob",
 		Usage:       "Retrieve blobs from a remote",
 		ArgsUsage:   "[flags] <remote> [<digest>, ...]",
 		Description: `Fetch blobs by digests from a remote.`,
-		Flags:       commands.RegistryFlags,
-		Action: func(context *cli.Context) error {
-			var (
-				ref     = context.Args().First()
-				digests = context.Args().Tail()
-			)
+		Flags: append(commands.RegistryFlags, []cli.Flag{
+			&cli.StringFlag{
+				Name:  "media-type",
+				Usage: "Specify target mediatype for request header",
+			},
+		}...),
+		DisableSliceFlagSeparator: true,
+		Action: func(ctx context.Context, cmd *cli.Command) error {
+			digests := cmd.Args().Tail()
 			if len(digests) == 0 {
 				return errors.New("must specify digests")
 			}
-			ctx, cancel := commands.AppContext(context)
+			ctx, cancel := commands.AppContext(ctx, cmd)
 			defer cancel()
 
-			resolver, err := commands.GetResolver(ctx, context)
+			resolver, err := commands.GetResolver(ctx, cmd)
 			if err != nil {
 				return err
 			}
 
+			ref := cmd.Args().First()
 			ctx = log.WithLogger(ctx, log.G(ctx).WithField("ref", ref))
 
 			log.G(ctx).Tracef("resolving")
@@ -487,10 +500,11 @@ var (
 				if err != nil {
 					return err
 				}
-				rc, _, err := fetcherByDigest.FetchByDigest(ctx, dgst)
+				rc, desc, err := fetcherByDigest.FetchByDigest(ctx, dgst, remotes.WithMediaType(cmd.String("media-type")))
 				if err != nil {
 					return err
 				}
+				log.G(ctx).Debugf("desc=%+v", desc)
 				_, err = io.Copy(os.Stdout, rc)
 				rc.Close()
 				if err != nil {
@@ -501,29 +515,29 @@ var (
 		},
 	}
 
-	pushObjectCommand = cli.Command{
+	pushObjectCommand = &cli.Command{
 		Name:        "push-object",
 		Usage:       "Push an object to a remote",
 		ArgsUsage:   "[flags] <remote> <object> <type>",
 		Description: `Push objects by identifier to a remote.`,
 		Flags:       commands.RegistryFlags,
-		Action: func(context *cli.Context) error {
+		Action: func(ctx context.Context, cmd *cli.Command) error {
 			var (
-				ref    = context.Args().Get(0)
-				object = context.Args().Get(1)
-				media  = context.Args().Get(2)
+				ref    = cmd.Args().Get(0)
+				object = cmd.Args().Get(1)
+				media  = cmd.Args().Get(2)
 			)
 			dgst, err := digest.Parse(object)
 			if err != nil {
 				return err
 			}
-			client, ctx, cancel, err := commands.NewClient(context)
+			client, ctx, cancel, err := commands.NewClient(ctx, cmd)
 			if err != nil {
 				return err
 			}
 			defer cancel()
 
-			resolver, err := commands.GetResolver(ctx, context)
+			resolver, err := commands.GetResolver(ctx, cmd)
 			if err != nil {
 				return err
 			}
@@ -541,6 +555,9 @@ var (
 			info, err := cs.Info(ctx, dgst)
 			if err != nil {
 				return err
+			}
+			if info.Size < 0 {
+				return fmt.Errorf("invalid content size %d: %w", info.Size, errdefs.ErrInvalidArgument)
 			}
 			desc := ocispec.Descriptor{
 				MediaType: media,
@@ -568,13 +585,13 @@ var (
 
 			return nil
 		},
+		DisableSliceFlagSeparator: true,
 	}
 )
 
-func edit(context *cli.Context, rd io.Reader) (_ io.ReadCloser, retErr error) {
-	editor := context.String("editor")
+func edit(editor string, rd io.Reader) (_ io.ReadCloser, retErr error) {
 	if editor == "" {
-		return nil, fmt.Errorf("editor is required")
+		return nil, errors.New("editor is required")
 	}
 
 	tmp, err := os.CreateTemp(os.Getenv("XDG_RUNTIME_DIR"), "edit-")
@@ -588,12 +605,14 @@ func edit(context *cli.Context, rd io.Reader) (_ io.ReadCloser, retErr error) {
 		}
 	}()
 	_, err = io.Copy(tmp, rd)
-	tmp.Close()
+	_ = tmp.Close()
 	if err != nil {
 		return nil, err
 	}
 
-	cmd := exec.Command("sh", "-c", fmt.Sprintf("%s %s", editor, tmp.Name()))
+	// The editor is an explicit user-provided shell command. Pass the temporary
+	// filename as an argument so the shell does not interpret it.
+	cmd := exec.Command("sh", "-c", editor+` "$@"`, "editor", tmp.Name()) //nolint:gosec // G702: the editor is intentionally a shell command.
 
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout

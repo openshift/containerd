@@ -17,21 +17,23 @@
 package tasks
 
 import (
-	"github.com/containerd/containerd/cmd/ctr/commands"
-	"github.com/urfave/cli"
+	"context"
+
+	"github.com/containerd/containerd/v2/cmd/ctr/commands"
+	"github.com/urfave/cli/v3"
 )
 
-var pauseCommand = cli.Command{
+var pauseCommand = &cli.Command{
 	Name:      "pause",
 	Usage:     "Pause an existing container",
 	ArgsUsage: "CONTAINER",
-	Action: func(context *cli.Context) error {
-		client, ctx, cancel, err := commands.NewClient(context)
+	Action: func(ctx context.Context, cmd *cli.Command) error {
+		client, ctx, cancel, err := commands.NewClient(ctx, cmd)
 		if err != nil {
 			return err
 		}
 		defer cancel()
-		container, err := client.LoadContainer(ctx, context.Args().First())
+		container, err := client.LoadContainer(ctx, cmd.Args().First())
 		if err != nil {
 			return err
 		}
@@ -41,4 +43,5 @@ var pauseCommand = cli.Command{
 		}
 		return task.Pause(ctx)
 	},
+	DisableSliceFlagSeparator: true,
 }

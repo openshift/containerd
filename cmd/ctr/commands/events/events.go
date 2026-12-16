@@ -17,32 +17,33 @@
 package events
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 
-	"github.com/containerd/containerd/cmd/ctr/commands"
-	"github.com/containerd/containerd/events"
+	"github.com/containerd/containerd/v2/cmd/ctr/commands"
+	"github.com/containerd/containerd/v2/core/events"
 	"github.com/containerd/log"
 	"github.com/containerd/typeurl/v2"
-	"github.com/urfave/cli"
+	"github.com/urfave/cli/v3"
 
 	// Register grpc event types
 	_ "github.com/containerd/containerd/api/events"
 )
 
 // Command is the cli command for displaying containerd events
-var Command = cli.Command{
+var Command = &cli.Command{
 	Name:    "events",
 	Aliases: []string{"event"},
 	Usage:   "Display containerd events",
-	Action: func(context *cli.Context) error {
-		client, ctx, cancel, err := commands.NewClient(context)
+	Action: func(ctx context.Context, cmd *cli.Command) error {
+		client, ctx, cancel, err := commands.NewClient(ctx, cmd)
 		if err != nil {
 			return err
 		}
 		defer cancel()
 		eventsClient := client.EventService()
-		eventsCh, errCh := eventsClient.Subscribe(ctx, context.Args()...)
+		eventsCh, errCh := eventsClient.Subscribe(ctx, cmd.Args().Slice()...)
 		for {
 			var e *events.Envelope
 			select {
@@ -75,4 +76,5 @@ var Command = cli.Command{
 			}
 		}
 	},
+	DisableSliceFlagSeparator: true,
 }

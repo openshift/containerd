@@ -23,15 +23,63 @@ import (
 	"strings"
 	"testing"
 
+	. "github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/core/images"
+	"github.com/containerd/containerd/v2/defaults"
+	imagelist "github.com/containerd/containerd/v2/integration/images"
+	"github.com/containerd/containerd/v2/pkg/labels"
+	"github.com/containerd/errdefs"
 	"github.com/containerd/platforms"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-
-	. "github.com/containerd/containerd"
-	"github.com/containerd/containerd/errdefs"
-	"github.com/containerd/containerd/images"
-	imagelist "github.com/containerd/containerd/integration/images"
-	"github.com/containerd/containerd/labels"
+	"github.com/stretchr/testify/require"
 )
+
+func TestPullFetchAllContent(t *testing.T) {
+	ctx, cancel := testContext(t)
+	defer cancel()
+
+	client, err := newClient(t, address)
+	require.NoError(t, err)
+	defer client.Close()
+
+	imageName := imagelist.Get(imagelist.Pause)
+	image, err := client.Pull(ctx, imageName, WithPullUnpack, WithPullSnapshotter(testSnapshotter))
+	require.NoError(t, err)
+	defer client.ImageService().Delete(ctx, imageName, images.SynchronousDelete())
+
+	cs := client.ContentStore()
+	manifest, err := images.Manifest(ctx, cs, image.Target(), platforms.Default())
+	require.NoError(t, err)
+	require.NotEmpty(t, manifest.Layers)
+	layer := manifest.Layers[0]
+	_, err = cs.Info(ctx, layer.Digest)
+	require.NoError(t, err)
+
+	// Keep subsequent pulls on the same image even if the tag changes.
+	ref := imageName + "@" + image.Target().Digest.String()
+	defer client.ImageService().Delete(ctx, ref, images.SynchronousDelete())
+
+	require.NoError(t, cs.Delete(ctx, layer.Digest))
+	_, err = cs.Info(ctx, layer.Digest)
+	require.True(t, errdefs.IsNotFound(err), "layer should be missing: %v", err)
+	unpacked, err := image.IsUnpacked(ctx, testSnapshotter)
+	require.NoError(t, err)
+	require.True(t, unpacked, "deleting the blob must leave the snapshot intact")
+
+	_, err = client.Pull(ctx, ref, WithPullUnpack, WithPullSnapshotter(testSnapshotter))
+	require.NoError(t, err)
+	_, err = cs.Info(ctx, layer.Digest)
+	require.True(t, errdefs.IsNotFound(err), "default pull should leave the layer missing: %v", err)
+
+	_, err = client.Pull(ctx, ref,
+		WithPullUnpack,
+		WithPullSnapshotter(testSnapshotter),
+		WithUnpackOpts([]UnpackOpt{WithUnpackFetchAllContent()}),
+	)
+	require.NoError(t, err)
+	_, err = cs.Info(ctx, layer.Digest)
+	require.NoError(t, err, "fetch-all pull should restore the layer")
+}
 
 func TestImageIsUnpacked(t *testing.T) {
 	imageName := imagelist.Get(imagelist.Pause)
@@ -58,7 +106,7 @@ func TestImageIsUnpacked(t *testing.T) {
 	}
 
 	// Check that image is not unpacked
-	unpacked, err := image.IsUnpacked(ctx, DefaultSnapshotter)
+	unpacked, err := image.IsUnpacked(ctx, defaults.DefaultSnapshotter)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,11 +115,11 @@ func TestImageIsUnpacked(t *testing.T) {
 	}
 
 	// Check that image is unpacked
-	err = image.Unpack(ctx, DefaultSnapshotter)
+	err = image.Unpack(ctx, defaults.DefaultSnapshotter)
 	if err != nil {
 		t.Fatal(err)
 	}
-	unpacked, err = image.IsUnpacked(ctx, DefaultSnapshotter)
+	unpacked, err = image.IsUnpacked(ctx, defaults.DefaultSnapshotter)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +267,7 @@ func TestImageUsage(t *testing.T) {
 		t.Fatalf("Expected actual usage to equal manifest reported usage of %d: got %d", s3, s)
 	}
 
-	err = image.Unpack(ctx, DefaultSnapshotter)
+	err = image.Unpack(ctx, defaults.DefaultSnapshotter)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,7 +284,7 @@ func TestImageSupportedBySnapshotter_Error(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		unsupportedImage = "registry.k8s.io/pause-amd64:3.2"
 	} else {
-		unsupportedImage = "mcr.microsoft.com/windows/nanoserver:1809"
+		unsupportedImage = "ghcr.io/containerd/windows/nanoserver:1809"
 	}
 
 	ctx, cancel := testContext(t)
@@ -255,14 +303,13 @@ func TestImageSupportedBySnapshotter_Error(t *testing.T) {
 	}
 
 	_, err = client.Pull(ctx, unsupportedImage,
-		WithSchema1Conversion,
 		WithPlatform(platforms.DefaultString()),
-		WithPullSnapshotter(DefaultSnapshotter),
+		WithPullSnapshotter(defaults.DefaultSnapshotter),
 		WithPullUnpack,
 		WithUnpackOpts([]UnpackOpt{WithSnapshotterPlatformCheck()}),
 	)
 
 	if err == nil {
-		t.Fatalf("expected unpacking %s for snapshotter %s to fail", unsupportedImage, DefaultSnapshotter)
+		t.Fatalf("expected unpacking %s for snapshotter %s to fail", unsupportedImage, defaults.DefaultSnapshotter)
 	}
 }

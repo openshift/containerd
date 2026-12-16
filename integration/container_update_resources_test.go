@@ -28,9 +28,9 @@ import (
 	"github.com/containerd/cgroups/v3"
 	"github.com/containerd/cgroups/v3/cgroup1"
 	cgroupsv2 "github.com/containerd/cgroups/v3/cgroup2"
-	"github.com/containerd/containerd"
-	"github.com/containerd/containerd/integration/images"
-	criopts "github.com/containerd/containerd/pkg/cri/opts"
+	containerd "github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/integration/images"
+	criopts "github.com/containerd/containerd/v2/internal/cri/opts"
 	runtimespec "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -78,7 +78,7 @@ func getCgroupSwapLimitForTask(t *testing.T, task containerd.Task) uint64 {
 		if err != nil {
 			t.Fatal(err)
 		}
-		stat, err := cgroup2.Stat()
+		stat, err := cgroup2.StatFiltered(cgroupsv2.StatMemory)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -105,7 +105,7 @@ func getCgroupMemoryLimitForTask(t *testing.T, task containerd.Task) uint64 {
 		if err != nil {
 			t.Fatal(err)
 		}
-		stat, err := cgroup2.Stat()
+		stat, err := cgroup2.StatFiltered(cgroupsv2.StatMemory)
 		if err != nil {
 			t.Fatal(err)
 		}

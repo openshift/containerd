@@ -17,67 +17,71 @@
 package tasks
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/url"
 	"os"
 
 	"github.com/containerd/console"
-	"github.com/containerd/containerd"
-	"github.com/containerd/containerd/cio"
-	"github.com/containerd/containerd/cmd/ctr/commands"
-	"github.com/containerd/containerd/oci"
-	"github.com/sirupsen/logrus"
-	"github.com/urfave/cli"
+	containerd "github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/cmd/ctr/commands"
+	"github.com/containerd/containerd/v2/pkg/cio"
+	"github.com/containerd/containerd/v2/pkg/oci"
+	"github.com/containerd/log"
+	"github.com/urfave/cli/v3"
 )
 
-var execCommand = cli.Command{
-	Name:           "exec",
-	Usage:          "Execute additional processes in an existing container",
-	ArgsUsage:      "[flags] CONTAINER CMD [ARG...]",
-	SkipArgReorder: true,
+var execCommand = &cli.Command{
+	Name:      "exec",
+	Usage:     "Execute additional processes in an existing container",
+	ArgsUsage: "[flags] CONTAINER CMD [ARG...]",
 	Flags: []cli.Flag{
-		cli.StringFlag{
+		&cli.StringFlag{
 			Name:  "cwd",
 			Usage: "Working directory of the new process",
 		},
-		cli.BoolFlag{
-			Name:  "tty,t",
-			Usage: "Allocate a TTY for the container",
+		&cli.BoolFlag{
+			Name:    "tty",
+			Aliases: []string{"t"},
+			Usage:   "Allocate a TTY for the container",
 		},
-		cli.BoolFlag{
-			Name:  "detach,d",
-			Usage: "Detach from the task after it has started execution",
+		&cli.BoolFlag{
+			Name:    "detach",
+			Aliases: []string{"d"},
+			Usage:   "Detach from the task after it has started execution",
 		},
-		cli.StringFlag{
+		&cli.StringFlag{
 			Name:     "exec-id",
 			Required: true,
 			Usage:    "Exec specific id for the process",
 		},
-		cli.StringFlag{
+		&cli.StringFlag{
 			Name:  "fifo-dir",
 			Usage: "Directory used for storing IO FIFOs",
 		},
-		cli.StringFlag{
+		&cli.StringFlag{
 			Name:  "log-uri",
 			Usage: "Log uri for custom shim logging",
 		},
-		cli.StringFlag{
+		&cli.StringFlag{
 			Name:  "user",
 			Usage: "User id or name",
 		},
 	},
-	Action: func(context *cli.Context) error {
+	DisableSliceFlagSeparator: true,
+	StopOnNthArg:              new(1),
+	Action: func(ctx context.Context, cmd *cli.Command) error {
 		var (
-			id     = context.Args().First()
-			args   = context.Args().Tail()
-			tty    = context.Bool("tty")
-			detach = context.Bool("detach")
+			id     = cmd.Args().First()
+			args   = cmd.Args().Tail()
+			tty    = cmd.Bool("tty")
+			detach = cmd.Bool("detach")
 		)
 		if id == "" {
 			return errors.New("container id must be provided")
 		}
-		client, ctx, cancel, err := commands.NewClient(context)
+		client, ctx, cancel, err := commands.NewClient(ctx, cmd)
 		if err != nil {
 			return err
 		}
@@ -90,7 +94,7 @@ var execCommand = cli.Command{
 		if err != nil {
 			return err
 		}
-		if user := context.String("user"); user != "" {
+		if user := cmd.String("user"); user != "" {
 			c, err := container.Info(ctx)
 			if err != nil {
 				return err
@@ -104,7 +108,7 @@ var execCommand = cli.Command{
 		pspec.Terminal = tty
 		pspec.Args = args
 
-		if cwd := context.String("cwd"); cwd != "" {
+		if cwd := cmd.String("cwd"); cwd != "" {
 			pspec.Cwd = cwd
 		}
 
@@ -121,8 +125,8 @@ var execCommand = cli.Command{
 			con console.Console
 		)
 
-		fifoDir := context.String("fifo-dir")
-		logURI := context.String("log-uri")
+		fifoDir := cmd.String("fifo-dir")
+		logURI := cmd.String("log-uri")
 		ioOpts := []cio.Opt{cio.WithFIFODir(fifoDir)}
 		switch {
 		case tty && logURI != "":
@@ -149,7 +153,7 @@ var execCommand = cli.Command{
 			ioCreator = cio.NewCreator(append([]cio.Opt{cio.WithStreams(stdinC, os.Stdout, os.Stderr)}, ioOpts...)...)
 		}
 
-		process, err := task.Exec(ctx, context.String("exec-id"), pspec, ioCreator)
+		process, err := task.Exec(ctx, cmd.String("exec-id"), pspec, ioCreator)
 		if err != nil {
 			return err
 		}
@@ -174,7 +178,7 @@ var execCommand = cli.Command{
 		}
 		if tty {
 			if err := HandleConsoleResize(ctx, process, con); err != nil {
-				logrus.WithError(err).Error("console resize")
+				log.L.WithError(err).Error("console resize")
 			}
 		} else {
 			sigc := commands.ForwardAllSignals(ctx, process)
@@ -185,8 +189,10 @@ var execCommand = cli.Command{
 		if err != nil {
 			return err
 		}
+		process.IO().Wait()
+		process.IO().Close()
 		if code != 0 {
-			return cli.NewExitError("", int(code))
+			return cli.Exit("", int(code))
 		}
 		return nil
 	},

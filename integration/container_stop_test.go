@@ -22,7 +22,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/containerd/containerd/integration/images"
+	"github.com/containerd/containerd/v2/integration/images"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
@@ -67,7 +67,7 @@ func TestSharedPidMultiProcessContainerStop(t *testing.T) {
 			t.Log("The container state should be exited")
 			s, err := runtimeService.ContainerStatus(cn)
 			require.NoError(t, err)
-			assert.Equal(t, s.GetState(), runtime.ContainerState_CONTAINER_EXITED)
+			assert.Equal(t, runtime.ContainerState_CONTAINER_EXITED, s.GetState())
 		})
 	}
 }
@@ -101,8 +101,9 @@ func TestContainerStopCancellation(t *testing.T) {
 	t.Log("Stop the container with 3s timeout, but 1s context timeout")
 	// Note that with container pid namespace, the sleep process
 	// is pid 1, and SIGTERM sent by `StopContainer` will be ignored.
-	rawClient, err := RawRuntimeClient()
+	rawClient, conn, err := RawRuntimeClient()
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
 	defer cancel()
 	_, err = rawClient.StopContainer(ctx, &runtime.StopContainerRequest{
@@ -126,5 +127,5 @@ func TestContainerStopCancellation(t *testing.T) {
 	t.Log("The container state should be exited")
 	s, err := runtimeService.ContainerStatus(cn)
 	require.NoError(t, err)
-	assert.Equal(t, s.GetState(), runtime.ContainerState_CONTAINER_EXITED)
+	assert.Equal(t, runtime.ContainerState_CONTAINER_EXITED, s.GetState())
 }
