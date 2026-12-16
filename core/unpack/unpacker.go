@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -35,7 +36,6 @@ import (
 	"github.com/opencontainers/image-spec/identity"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"golang.org/x/sync/errgroup"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/diff"
@@ -49,8 +49,8 @@ import (
 )
 
 const (
-	labelSnapshotRef = "containerd.io/snapshot.ref"
-	unpackSpanPrefix = "pkg.unpack.unpacker"
+	labelSnapshotParent = "containerd.io/snapshot/parent-chain-id"
+	unpackSpanPrefix    = "pkg.unpack.unpacker"
 )
 
 // Result returns information about the unpacks which were completed.
@@ -61,10 +61,12 @@ type Result struct {
 type unpackerConfig struct {
 	platforms []*Platform
 
-	content content.Store
+	content  content.Store
+	fetchAll bool
 
-	limiter               *semaphore.Weighted
-	duplicationSuppressor kmutex.KeyedLocker
+	limiter               Limiter
+	duplicationSuppressor KeyedLocker
+	unpackLimiter         Limiter
 }
 
 // Platform represents a platform-specific unpack configuration which includes
@@ -72,10 +74,11 @@ type unpackerConfig struct {
 type Platform struct {
 	Platform platforms.Matcher
 
-	SnapshotterKey     string
-	Snapshotter        snapshots.Snapshotter
-	SnapshotOpts       []snapshots.Opt
-	SnapshotterExports map[string]string
+	SnapshotterKey          string
+	Snapshotter             snapshots.Snapshotter
+	SnapshotOpts            []snapshots.Opt
+	SnapshotterExports      map[string]string
+	SnapshotterCapabilities []string
 
 	Applier   diff.Applier
 	ApplyOpts []diff.ApplyOpt
@@ -87,6 +90,20 @@ type Platform struct {
 	// LayerTypes are the supported types to be considered layers
 	// Defaults to OCI image layers
 	LayerTypes []string
+}
+
+// KeyedLocker is an interface for managing job duplication by
+// locking on a given key.
+type KeyedLocker interface {
+	Lock(ctx context.Context, key string) error
+	Unlock(key string)
+}
+
+// Limiter interface is used to restrict the number of concurrent operations by
+// requiring operations to first acquire from the limiter and release when complete.
+type Limiter interface {
+	Acquire(context.Context, int64) error
+	Release(int64)
 }
 
 type UnpackerOpt func(*unpackerConfig) error
@@ -116,16 +133,33 @@ func WithUnpackPlatform(u Platform) UnpackerOpt {
 	})
 }
 
-func WithLimiter(l *semaphore.Weighted) UnpackerOpt {
+func WithLimiter(l Limiter) UnpackerOpt {
 	return UnpackerOpt(func(c *unpackerConfig) error {
 		c.limiter = l
 		return nil
 	})
 }
 
-func WithDuplicationSuppressor(d kmutex.KeyedLocker) UnpackerOpt {
+func WithDuplicationSuppressor(d KeyedLocker) UnpackerOpt {
 	return UnpackerOpt(func(c *unpackerConfig) error {
 		c.duplicationSuppressor = d
+		return nil
+	})
+}
+
+// WithFetchAllContent fetches all layers supplied to the unpacker, including
+// layers whose snapshots already exist.
+// It does not change the caller's platform selection.
+func WithFetchAllContent() UnpackerOpt {
+	return func(c *unpackerConfig) error {
+		c.fetchAll = true
+		return nil
+	}
+}
+
+func WithUnpackLimiter(l Limiter) UnpackerOpt {
+	return UnpackerOpt(func(c *unpackerConfig) error {
+		c.unpackLimiter = l
 		return nil
 	})
 }
@@ -170,8 +204,18 @@ func NewUnpacker(ctx context.Context, cs content.Store, opts ...UnpackerOpt) (*U
 // process will be started in a goroutine.
 func (u *Unpacker) Unpack(h images.Handler) images.Handler {
 	var (
-		lock   sync.Mutex
-		layers = map[digest.Digest][]ocispec.Descriptor{}
+		lock sync.Mutex
+		// Maps a config's digest to the layer descriptors of each manifest
+		// that names it, one slice per manifest. Layers cannot be unpacked
+		// until the diffIDs are known from the config. Manifests can share a
+		// config (compression variants of one image have identical diffIDs
+		// and so identical configs), which is why one digest can hold the
+		// layers of several manifests.
+		queuedLayers = map[digest.Digest][][]ocispec.Descriptor{}
+		// Maps a config's digest to the layer descriptors selected for unpack.
+		// Once these layers are queued for fetch, the value is set to nil. The key
+		// remains to prevent scheduling another unpack.
+		unpackedLayers = map[digest.Digest][]ocispec.Descriptor{}
 	)
 
 	var layerTypes map[string]bool
@@ -225,20 +269,53 @@ func (u *Unpacker) Unpack(h images.Handler) images.Handler {
 				}
 			}
 
+			if len(manifestLayers) == 0 {
+				return nonLayers, nil
+			}
+
 			lock.Lock()
 			for _, nl := range nonLayers {
-				layers[nl.Digest] = manifestLayers
+				if images.IsConfigType(nl.MediaType) || configTypes[nl.MediaType] {
+					queuedLayers[nl.Digest] = append(queuedLayers[nl.Digest], manifestLayers)
+				}
 			}
 			lock.Unlock()
 
 			children = nonLayers
 		} else if images.IsConfigType(desc.MediaType) || configTypes[desc.MediaType] {
 			lock.Lock()
-			l := layers[desc.Digest]
+			queued := queuedLayers[desc.Digest]
+			delete(queuedLayers, desc.Digest)
+			// Because manifests that share the same config unpack to the same
+			// snapshot chain, we only need to unpack the layers for one
+			// manifest. The layers for any remaining manifests sharing that
+			// config are still fetched to ensure they make it in the content
+			// store.
+			var first []ocispec.Descriptor
+			unpacked, ok := unpackedLayers[desc.Digest]
+			if !ok && len(queued) > 0 {
+				first, queued = queued[0], queued[1:]
+				unpacked = first
+				unpackedLayers[desc.Digest] = first
+			}
+			// Unpack may skip fetching layers whose snapshots already exist.
+			// If another manifest shares this config, explicitly fetch the first
+			// manifest's layers too so every manifest's blobs reach the content
+			// store. For a config used by only one manifest, leave fetching to
+			// unpack.
+			if len(queued) > 0 && len(unpacked) > 0 {
+				queued = append(queued, unpacked)
+				unpackedLayers[desc.Digest] = nil
+			}
 			lock.Unlock()
-			if len(l) > 0 {
+			if len(first) > 0 {
 				u.eg.Go(func() error {
-					return u.unpack(h, desc, l)
+					return u.unpack(h, desc, first)
+				})
+			}
+			for _, layers := range queued {
+				u.eg.Go(func() error {
+					return u.fetch(u.ctx, h, layers, nil)
 				})
 			}
 		}
@@ -265,6 +342,28 @@ type unpackConfig struct {
 
 	// RootFS references the layer content addresses used by the image.
 	RootFS ocispec.RootFS `json:"rootfs"`
+}
+
+type unpackStatus struct {
+	err     error
+	desc    ocispec.Descriptor
+	bottomF func(bool) error
+	span    *tracing.Span
+	startAt time.Time
+}
+
+// layerSnapshotLabels filters out containerd.io/snapshot/uidmapping and
+// .../gidmapping annotations from the (untrusted) image manifest to prevent
+// snapshotters from incorrectly chowning the extracted layer to the supplied
+// mapped host uid/gid.
+func layerSnapshotLabels(annotations map[string]string) map[string]string {
+	labels := snapshots.FilterInheritedLabels(annotations)
+	if labels == nil {
+		labels = make(map[string]string)
+	}
+	delete(labels, snapshots.LabelSnapshotUIDMapping)
+	delete(labels, snapshots.LabelSnapshotGIDMapping)
+	return labels
 }
 
 func (u *Unpacker) unpack(
@@ -323,43 +422,84 @@ func (u *Unpacker) unpack(
 
 		fetchOffset int
 		fetchC      []chan struct{}
-		fetchErr    chan error
+		fetchDone   chan struct{}
+		fetchErr    error
+
+		parallel = u.supportParallel(unpack)
 	)
 
-	// If there is an early return, ensure any ongoing
-	// fetches get their context cancelled
+	// Cancel outstanding fetches on return, joining them for fetch-all callers.
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	defer func() {
+		cancel()
+		if u.fetchAll && fetchDone != nil {
+			<-fetchDone
+		}
+	}()
+
+	startFetch := func(i int) {
+		if fetchDone != nil {
+			return
+		}
+		fetchOffset = i
+		fetchC = make([]chan struct{}, len(layers)-i)
+		for j := range fetchC {
+			fetchC[j] = make(chan struct{})
+		}
+		fetchDone = make(chan struct{})
+		go func() {
+			fetchErr = u.fetch(ctx, h, layers[i:], fetchC)
+			close(fetchDone)
+		}()
+	}
+	if u.fetchAll {
+		// Retained snapshots do not imply that their compressed blobs survived GC.
+		// Each extraction still waits only for its own layer's download.
+		startFetch(0)
+	}
 
 	// pre-calculate chain ids for each layer
 	chainIDs := make([]digest.Digest, len(diffIDs))
 	copy(chainIDs, diffIDs)
 	chainIDs = identity.ChainIDs(chainIDs)
 
-	doUnpackFn := func(i int, desc ocispec.Descriptor) error {
-		var parent string
-		if i > 0 {
+	topHalf := func(i int, desc ocispec.Descriptor, span *tracing.Span, startAt time.Time) (<-chan *unpackStatus, error) {
+		var (
+			err     error
+			parent  string
+			chainID string
+		)
+		if i > 0 && !parallel {
 			parent = chainIDs[i-1].String()
 		}
-		chainID := chainIDs[i].String()
+		chainID = chainIDs[i].String()
 
 		unlock, err := u.lockSnChainID(ctx, chainID, unpack.SnapshotterKey)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		defer unlock()
+		defer func() {
+			if err != nil {
+				unlock()
+			}
+		}()
 
-		// inherits annotations which are provided as snapshot labels.
-		snapshotLabels := snapshots.FilterInheritedLabels(desc.Annotations)
-		if snapshotLabels == nil {
-			snapshotLabels = make(map[string]string)
+		// inherits a filtered set of annotations which are provided as snapshot labels
+		snapshotLabels := layerSnapshotLabels(desc.Annotations)
+		snapshotLabels[snapshots.LabelSnapshotRef] = chainID
+		snapshotLabels[snapshots.LabelSnapshotDiffID] = diffIDs[i].String()
+		if i > 0 {
+			snapshotLabels[labelSnapshotParent] = chainIDs[i-1].String()
 		}
-		snapshotLabels[labelSnapshotRef] = chainID
 
 		var (
 			key    string
 			mounts []mount.Mount
-			opts   = append(unpack.SnapshotOpts, snapshots.WithLabels(snapshotLabels))
+			// Clone before appending: topHalf runs concurrently per layer in
+			// parallel mode, and appending directly to unpack.SnapshotOpts could
+			// write into its shared backing array from multiple goroutines.
+			opts   = append(slices.Clone(unpack.SnapshotOpts), snapshots.WithLabels(snapshotLabels))
+			staged bool
 		)
 
 		for try := 1; try <= 3; try++ {
@@ -368,25 +508,33 @@ func (u *Unpacker) unpack(
 			mounts, err = sn.Prepare(ctx, key, parent, opts...)
 			if err != nil {
 				if errdefs.IsAlreadyExists(err) {
-					if _, err := sn.Stat(ctx, chainID); err != nil {
+					if snInfo, err := sn.Stat(ctx, chainID); err != nil {
 						if !errdefs.IsNotFound(err) {
-							return fmt.Errorf("failed to stat snapshot %s: %w", chainID, err)
+							return nil, fmt.Errorf("failed to stat snapshot %s: %w", chainID, err)
 						}
 						// Try again, this should be rare, log it
 						log.G(ctx).WithField("key", key).WithField("chainid", chainID).Debug("extraction snapshot already exists, chain id not found")
 					} else {
+						log.G(ctx).Debugf("snapshot %s with chainID %s already exists, skip extraction of blob %q", snInfo.Name, chainID, desc.Digest)
 						// no need to handle, snapshot now found with chain id
-						return nil
+						return nil, nil
 					}
 				} else {
-					return fmt.Errorf("failed to prepare extraction snapshot %q: %w", key, err)
+					return nil, fmt.Errorf("failed to prepare extraction snapshot %q: %w", key, err)
 				}
 			} else {
 				break
 			}
 		}
 		if err != nil {
-			return fmt.Errorf("unable to prepare extraction snapshot: %w", err)
+			return nil, fmt.Errorf("unable to prepare extraction snapshot: %w", err)
+		}
+
+		if isStaged(mounts) {
+			// The snapshotter staged the layer content into the active snapshot
+			// as read-only (e.g. a layer content cache hit). Skip apply,
+			// but still commit it below (which applies the parent).
+			staged = true
 		}
 
 		// Abort the snapshot if commit does not happen
@@ -396,66 +544,152 @@ func (u *Unpacker) unpack(
 			}
 		}
 
-		if fetchErr == nil {
-			fetchErr = make(chan error, 1)
-			fetchOffset = i
-			fetchC = make([]chan struct{}, len(layers)-fetchOffset)
-			for i := range fetchC {
-				fetchC[i] = make(chan struct{})
-			}
-
-			go func(i int) {
-				err := u.fetch(ctx, h, layers[i:], fetchC)
-				if err != nil {
-					fetchErr <- err
-				}
-				close(fetchErr)
-			}(i)
-		}
-
-		select {
-		case <-ctx.Done():
-			cleanup.Do(ctx, abort)
-			return ctx.Err()
-		case err := <-fetchErr:
-			if err != nil {
+		// commitF is the bottom half shared by normal and staged layers: it rebases
+		// in the real parent (parallel mode) and commits the snapshot. Staged layers
+		// skip apply's digest verification, so they cannot set the uncompressed label.
+		commitF := func(shouldAbort bool) error {
+			defer unlock()
+			if shouldAbort {
 				cleanup.Do(ctx, abort)
-				return err
-			}
-		case <-fetchC[i-fetchOffset]:
-		}
-
-		diff, err := a.Apply(ctx, desc, mounts, unpack.ApplyOpts...)
-		if err != nil {
-			cleanup.Do(ctx, abort)
-			return fmt.Errorf("failed to extract layer (%s %s) to %s as %q: %w", desc.MediaType, desc.Digest, unpack.SnapshotterKey, key, err)
-		}
-		if diff.Digest != diffIDs[i] {
-			cleanup.Do(ctx, abort)
-			return fmt.Errorf("wrong diff id calculated on extraction %q", diffIDs[i])
-		}
-
-		if err = sn.Commit(ctx, chainID, key, opts...); err != nil {
-			cleanup.Do(ctx, abort)
-			if errdefs.IsAlreadyExists(err) {
 				return nil
 			}
-			return fmt.Errorf("failed to commit snapshot %s: %w", key, err)
+
+			if i > 0 && parallel {
+				opts = append(opts, snapshots.WithParent(chainIDs[i-1].String()))
+			}
+			if err := sn.Commit(ctx, chainID, key, opts...); err != nil {
+				cleanup.Do(ctx, abort)
+				if errdefs.IsAlreadyExists(err) {
+					return nil
+				}
+				return fmt.Errorf("failed to commit snapshot %s: %w", key, err)
+			}
+
+			if staged {
+				// Apply did not verify the uncompressed digest, even if fetched.
+				return nil
+			}
+
+			// Set the uncompressed label after the uncompressed
+			// digest has been verified through apply.
+			cinfo := content.Info{
+				Digest: desc.Digest,
+				Labels: map[string]string{
+					labels.LabelUncompressed: diffIDs[i].String(),
+				},
+			}
+			if _, err := cs.Update(ctx, cinfo, "labels."+labels.LabelUncompressed); err != nil {
+				return err
+			}
+			return nil
 		}
 
-		// Set the uncompressed label after the uncompressed
-		// digest has been verified through apply.
-		cinfo := content.Info{
-			Digest: desc.Digest,
-			Labels: map[string]string{
-				labels.LabelUncompressed: diff.Digest.String(),
-			},
+		if staged {
+			// Content is already staged in the active snapshot; no apply is needed.
+			// Downloads may still be running. Run commitF in the (serialized)
+			// bottom half so the parent is rebased in and the chain is linked.
+			resCh := make(chan *unpackStatus, 1)
+			resCh <- &unpackStatus{
+				desc:    desc,
+				span:    span,
+				startAt: startAt,
+				bottomF: commitF,
+			}
+			close(resCh)
+			return resCh, nil
 		}
-		if _, err := cs.Update(ctx, cinfo, "labels."+labels.LabelUncompressed); err != nil {
-			return err
+
+		startFetch(i)
+
+		if err = u.acquire(ctx, u.unpackLimiter); err != nil {
+			cleanup.Do(ctx, abort)
+			return nil, err
 		}
-		return nil
+
+		resCh := make(chan *unpackStatus, 1)
+		go func() {
+			defer func() {
+				u.release(u.unpackLimiter)
+				close(resCh)
+			}()
+
+			status := &unpackStatus{
+				desc:    desc,
+				span:    span,
+				startAt: startAt,
+				bottomF: commitF,
+			}
+
+			select {
+			case <-ctx.Done():
+				status.err = ctx.Err()
+			case <-fetchDone:
+				status.err = fetchErr
+			case <-fetchC[i-fetchOffset]:
+			}
+			if status.err != nil {
+				cleanup.Do(ctx, abort)
+				resCh <- status
+				return
+			}
+
+			// In case of parallel unpack, the parent snapshot isn't provided to the snapshotter.
+			// The overlayfs will return bind mounts for all layers, we need to convert them
+			// to overlay mounts for the applier to perform whiteout conversion correctly.
+			// TODO: this is a temporary workaround until #13053 lands.
+			// See: https://github.com/containerd/containerd/issues/13030
+			if i > 0 && parallel && unpack.SnapshotterKey == "overlayfs" {
+				mounts = bindToOverlay(mounts)
+			}
+
+			diff, err := a.Apply(ctx, desc, mounts, unpack.ApplyOpts...)
+			if err != nil {
+				cleanup.Do(ctx, abort)
+				status.err = fmt.Errorf("failed to extract layer (%s %s) to %s as %q: %w", desc.MediaType, desc.Digest, unpack.SnapshotterKey, key, err)
+				resCh <- status
+				return
+			}
+
+			if diff.Digest != diffIDs[i] {
+				cleanup.Do(ctx, abort)
+				status.err = fmt.Errorf("wrong diff id %q calculated on extraction %q, desc %q", diff.Digest, diffIDs[i], desc.Digest)
+				resCh <- status
+				return
+			}
+
+			resCh <- status
+		}()
+
+		return resCh, nil
 	}
+
+	bottomHalf := func(s *unpackStatus, prevErrs error) error {
+		var err error
+		if s.err != nil {
+			s.bottomF(true)
+			err = s.err
+		} else if prevErrs != nil {
+			s.bottomF(true)
+			err = fmt.Errorf("aborted")
+		} else {
+			err = s.bottomF(false)
+		}
+
+		s.span.SetStatus(err)
+		s.span.End()
+		if err == nil {
+			log.G(ctx).WithFields(log.Fields{
+				"layer":    s.desc.Digest,
+				"duration": time.Since(s.startAt),
+			}).Debug("layer unpacked")
+		}
+		return err
+	}
+
+	var (
+		statusChans []<-chan *unpackStatus
+		topErr      error
+	)
 
 	for i, desc := range layers {
 		_, layerSpan := tracing.StartSpan(ctx, tracing.Name(unpackSpanPrefix, "unpackLayer"))
@@ -465,16 +699,54 @@ func (u *Unpacker) unpack(
 			tracing.Attribute("layer.media.size", desc.Size),
 			tracing.Attribute("layer.media.digest", desc.Digest.String()),
 		)
-		if err := doUnpackFn(i, desc); err != nil {
+		statusCh, err := topHalf(i, desc, layerSpan, unpackLayerStart)
+		if err != nil {
 			layerSpan.SetStatus(err)
 			layerSpan.End()
-			return err
+			if !parallel {
+				return err
+			}
+			// Layers queued before the failure still need to be drained and
+			// committed (or aborted) below, so remember the error and join it
+			// after the drain instead of returning right away.
+			topErr = err
+			break
 		}
-		layerSpan.End()
-		log.G(ctx).WithFields(log.Fields{
-			"layer":    desc.Digest,
-			"duration": time.Since(unpackLayerStart),
-		}).Debug("layer unpacked")
+		if statusCh == nil {
+			// nothing to do, already exists
+			layerSpan.End()
+			continue
+		}
+		if parallel {
+			statusChans = append(statusChans, statusCh)
+		} else {
+			if err = bottomHalf(<-statusCh, nil); err != nil {
+				return err
+			}
+		}
+	}
+
+	// In parallel mode, snapshots still need to be committed and rebased sequentially
+	if parallel {
+		var errs error
+		for _, sc := range statusChans {
+			if err := bottomHalf(<-sc, errs); err != nil {
+				errs = errors.Join(errs, err)
+			}
+		}
+		errs = errors.Join(errs, topErr)
+		if errs != nil {
+			return errs
+		}
+	}
+
+	// In fetch-all mode, existing snapshots have no extraction waiting for downloads.
+	// Include those downloads and their errors in the unpack result.
+	if u.fetchAll && fetchDone != nil {
+		<-fetchDone
+		if fetchErr != nil {
+			return fetchErr
+		}
 	}
 
 	var chainID string
@@ -494,6 +766,7 @@ func (u *Unpacker) unpack(
 	log.G(ctx).WithFields(log.Fields{
 		"config":   config.Digest,
 		"chainID":  chainID,
+		"parallel": parallel,
 		"duration": time.Since(unpackStart),
 	}).Debug("image unpacked")
 
@@ -514,7 +787,7 @@ func (u *Unpacker) fetch(ctx context.Context, h images.Handler, layers []ocispec
 			ch = done[i]
 		}
 
-		if err := u.acquire(ctx); err != nil {
+		if err := u.acquire(ctx, u.limiter); err != nil {
 			return err
 		}
 
@@ -523,14 +796,14 @@ func (u *Unpacker) fetch(ctx context.Context, h images.Handler, layers []ocispec
 
 			unlock, err := u.lockBlobDescriptor(ctx2, desc)
 			if err != nil {
-				u.release()
+				u.release(u.limiter)
 				return err
 			}
 
 			_, err = h.Handle(ctx2, desc)
 
 			unlock()
-			u.release()
+			u.release(u.limiter)
 
 			if err != nil && !errors.Is(err, images.ErrSkipDesc) {
 				return err
@@ -546,18 +819,18 @@ func (u *Unpacker) fetch(ctx context.Context, h images.Handler, layers []ocispec
 	return eg.Wait()
 }
 
-func (u *Unpacker) acquire(ctx context.Context) error {
-	if u.limiter == nil {
+func (u *Unpacker) acquire(ctx context.Context, l Limiter) error {
+	if l == nil {
 		return nil
 	}
-	return u.limiter.Acquire(ctx, 1)
+	return l.Acquire(ctx, 1)
 }
 
-func (u *Unpacker) release() {
-	if u.limiter == nil {
+func (u *Unpacker) release(l Limiter) {
+	if l == nil {
 		return
 	}
-	u.limiter.Release(1)
+	l.Release(1)
 }
 
 func (u *Unpacker) lockSnChainID(ctx context.Context, chainID, snapshotter string) (func(), error) {
@@ -590,10 +863,64 @@ func (u *Unpacker) makeBlobDescriptorKey(desc ocispec.Descriptor) string {
 	return fmt.Sprintf("blob://%v", desc.Digest)
 }
 
+func (u *Unpacker) supportParallel(unpack *Platform) bool {
+	if u.unpackLimiter == nil {
+		return false
+	}
+	if !slices.Contains(unpack.SnapshotterCapabilities, snapshots.RebaseCap) {
+		log.L.Infof("snapshotter does not support rebase capability, unpacking will be sequential")
+		return false
+	}
+	return true
+}
+
 func uniquePart() string {
 	t := time.Now()
 	var b [3]byte
 	// Ignore read failures, just decreases uniqueness
 	rand.Read(b[:])
 	return fmt.Sprintf("%d-%s", t.Nanosecond(), base64.URLEncoding.EncodeToString(b[:]))
+}
+
+// isStaged reports whether a successful Prepare has already staged the
+// layer's content into the active snapshot instead of returning a normal,
+// writable active snapshot (e.g. a snapshotter serving the layer from a local
+// content cache). There is nothing to write into a staged snapshot, so the
+// caller should skip fetching and applying the layer, and just Commit the
+// snapshot as-is (applying the real parent at Commit time).
+//
+// Only the last root mount in the slice is inspected: earlier entries are
+// inputs consumed by mount templating (e.g. "{{ mount 0 }}" in an overlay's
+// lowerdir) rather than the mount that is actually stacked on top, so they
+// carry no information about writability. Mounts with a Target are child
+// mounts on a subdirectory of the root (e.g. read-only bind mounts appended
+// by nix-snapshotter) and are skipped, as they say nothing about whether the
+// root itself is writable.
+func isStaged(mounts []mount.Mount) bool {
+	for i := len(mounts) - 1; i >= 0; i-- {
+		if t := mounts[i].Target; t == "" || t == "/" {
+			return mounts[i].ReadOnly()
+		}
+	}
+	return false
+}
+
+// TODO: this is a temporary workaround until #13053 lands.
+func bindToOverlay(mounts []mount.Mount) []mount.Mount {
+	if len(mounts) != 1 || mounts[0].Type != "bind" {
+		return mounts
+	}
+
+	m := mount.Mount{
+		Type:   "overlay",
+		Source: "overlay",
+	}
+	for _, o := range mounts[0].Options {
+		if o != "rbind" {
+			m.Options = append(m.Options, o)
+		}
+	}
+	m.Options = append(m.Options, "upperdir="+mounts[0].Source)
+
+	return []mount.Mount{m}
 }

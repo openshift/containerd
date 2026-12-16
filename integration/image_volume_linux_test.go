@@ -42,20 +42,22 @@ func TestImageVolumeBasic(t *testing.T) {
 
 	snSrv := containerdClient.SnapshotService("overlayfs")
 	for _, tc := range []struct {
-		name                              string
-		containerImage                    string
-		selinuxLevel                      string
-		imageVolumeImage, imageVolumePath string
+		name                           string
+		containerImage                 string
+		selinuxLevel                   string
+		imageVolumeImage, imageSubPath string
+		containerPath                  string
 
-		execSyncCommands []string
-		execSyncError    string
-		execSyncOutput   string
+		createContainerError string
+		execSyncCommands     []string
+		execSyncError        string
+		execSyncOutput       string
 	}{
 		{
 			name:             "should be readonly content",
 			containerImage:   images.Get(images.Alpine),
 			imageVolumeImage: images.Get(images.Pause),
-			imageVolumePath:  "/image-mount",
+			containerPath:    "/image-mount",
 			execSyncCommands: []string{"rm", "/image-mount/pause"},
 			execSyncError:    "can't remove '/image-mount/pause': Read-only file system",
 		},
@@ -64,7 +66,7 @@ func TestImageVolumeBasic(t *testing.T) {
 			containerImage:   images.Get(images.ResourceConsumer),
 			selinuxLevel:     "s0:c4,c5",
 			imageVolumeImage: images.Get(images.Pause),
-			imageVolumePath:  "/image-mount",
+			containerPath:    "/image-mount",
 			execSyncCommands: []string{"ls", "-Z", "/image-mount"},
 			execSyncOutput:   "system_u:object_r:container_file_t:s0:c4,c5 pause",
 		},
@@ -73,9 +75,58 @@ func TestImageVolumeBasic(t *testing.T) {
 			containerImage:   images.Get(images.ResourceConsumer),
 			selinuxLevel:     "s0:c200,c100",
 			imageVolumeImage: images.Get(images.Pause),
-			imageVolumePath:  "/image-mount",
+			containerPath:    "/image-mount",
 			execSyncCommands: []string{"ls", "-Z", "/image-mount"},
 			execSyncOutput:   "system_u:object_r:container_file_t:s0:c100,c200 pause",
+		},
+		{
+			name:             "should only mount image subpath",
+			containerImage:   images.Get(images.Alpine),
+			imageVolumeImage: images.Get(images.Alpine),
+			imageSubPath:     "etc",
+			containerPath:    "/image-mount",
+			execSyncCommands: []string{"ls", filepath.Join("/image-mount", "os-release")},
+			execSyncOutput:   filepath.Join("/image-mount", "os-release"),
+		},
+		{
+			name:                 "fail to mount single file subpath",
+			containerImage:       images.Get(images.Alpine),
+			imageVolumeImage:     images.Get(images.Pause),
+			imageSubPath:         "pause",
+			containerPath:        "/image-mount",
+			createContainerError: "only directory subpath is supported",
+		},
+		{
+			name:                 "fail to mount non-existent subpath",
+			containerImage:       images.Get(images.Alpine),
+			imageVolumeImage:     images.Get(images.Alpine),
+			imageSubPath:         "non-existent-subpath",
+			containerPath:        "/image-mount",
+			createContainerError: "no such file or directory",
+		},
+		{
+			name:                 "fail to mount absolute subpath",
+			containerImage:       images.Get(images.Alpine),
+			imageVolumeImage:     images.Get(images.Alpine),
+			imageSubPath:         "/etc",
+			containerPath:        "/image-mount",
+			createContainerError: "path escapes from parent",
+		},
+		{
+			name:                 "fail to mount escaped subpath",
+			containerImage:       images.Get(images.Alpine),
+			imageVolumeImage:     images.Get(images.Alpine),
+			imageSubPath:         "etc/../../..",
+			containerPath:        "/image-mount",
+			createContainerError: "path escapes from parent",
+		},
+		{
+			name:                 "fail to mount a symlink file that escapes subpath",
+			containerImage:       images.Get(images.Alpine),
+			imageVolumeImage:     images.Get(images.Alpine),
+			imageSubPath:         "bin/sh", // `bin/sh` is a symlink to `/bin/busybox` in the mount image
+			containerPath:        "/image-mount",
+			createContainerError: "path escapes from parent",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -85,7 +136,13 @@ func TestImageVolumeBasic(t *testing.T) {
 				}
 			}
 
-			podCtx, cnID := setupRunningContainerWithImageVolume(t, tc.selinuxLevel, tc.containerImage, tc.imageVolumeImage, tc.imageVolumePath)
+			podCtx, cnID, err := setupRunningContainerWithImageVolume(t, tc.selinuxLevel, tc.containerImage, tc.imageVolumeImage, tc.imageSubPath, tc.containerPath)
+			if err != nil {
+				require.NotEmpty(t, tc.createContainerError)
+				require.Contains(t, err.Error(), tc.createContainerError)
+				return
+			}
+			require.Empty(t, tc.createContainerError)
 
 			cleanup := true
 			defer func() {
@@ -107,7 +164,7 @@ func TestImageVolumeBasic(t *testing.T) {
 				cleanup = false
 
 				t.Log("Check snapshot after deleting pod")
-				for i := 0; i < 30; i++ {
+				for range 30 {
 					_, err := snSrv.Mounts(ctx, volumeImgTarget)
 					if errdefs.IsNotFound(err) {
 						return
@@ -131,7 +188,36 @@ func TestImageVolumeBasic(t *testing.T) {
 	}
 }
 
-func setupRunningContainerWithImageVolume(t *testing.T, selinuxLevel string, containerImage string, imageVolumeName, imageVolumePath string) (*podTCtx, string) {
+func TestImageVolumeReusableAfterFailure(t *testing.T) {
+	ctx := namespaces.WithNamespace(context.Background(), "k8s.io")
+	image := images.Get(images.Alpine)
+	pullImagesByCRI(t, imageService, image)
+
+	img, err := containerdClient.GetImage(ctx, image)
+	require.NoError(t, err)
+	podCtx := newPodTCtx(t, runtimeService, t.Name(), "image-volume")
+	defer podCtx.stop(true)
+
+	target := filepath.Join(podCtx.imageVolumeDir(), img.Target().Digest.Encoded())
+
+	cfg := ContainerConfig("invalid-image-subpath", image,
+		WithImageVolumeMount(image, "does-not-exist", "/image-mount"))
+	_, err = podCtx.rSvc.CreateContainer(podCtx.id, cfg, podCtx.cfg)
+	require.ErrorContains(t, err, "failed to ensure image subpath")
+
+	_, err = containerdClient.SnapshotService("overlayfs").Stat(ctx, target)
+	require.NoError(t, err, "image volume snapshot should remain after the failed attempt")
+
+	cnID := podCtx.createContainer("valid-image-subpath", image,
+		criruntime.ContainerState_CONTAINER_RUNNING,
+		WithCommand("sleep", "1d"),
+		WithImageVolumeMount(image, "etc", "/image-mount"))
+	stdout, _, err := podCtx.rSvc.ExecSync(cnID, []string{"cat", "/image-mount/os-release"}, 0)
+	require.NoError(t, err)
+	require.Contains(t, string(stdout), "Alpine Linux")
+}
+
+func setupRunningContainerWithImageVolume(t *testing.T, selinuxLevel string, containerImage string, imageVolumeName, imageSubPath, containerPath string) (podCtx *podTCtx, cnID string, err error) {
 	podLogDir := t.TempDir()
 
 	podOpts := []PodSandboxOpts{
@@ -140,9 +226,9 @@ func setupRunningContainerWithImageVolume(t *testing.T, selinuxLevel string, con
 	if selinuxLevel != "" {
 		podOpts = append(podOpts, WithSelinuxLevel(selinuxLevel))
 	}
-	podCtx := newPodTCtx(t, runtimeService, t.Name(), "image-voloume", podOpts...)
+	podCtx = newPodTCtx(t, runtimeService, t.Name(), "image-voloume", podOpts...)
 	defer func() {
-		if t.Failed() {
+		if t.Failed() || err != nil {
 			podCtx.stop(true)
 		}
 	}()
@@ -150,13 +236,18 @@ func setupRunningContainerWithImageVolume(t *testing.T, selinuxLevel string, con
 	pullImagesByCRI(t, imageService, containerImage, imageVolumeName)
 
 	containerName := "running"
-	cnID := podCtx.createContainer(containerName,
-		containerImage,
-		criruntime.ContainerState_CONTAINER_RUNNING,
+	cfg := ContainerConfig(containerName, containerImage,
 		WithCommand("sleep", "1d"),
-		WithImageVolumeMount(imageVolumeName, imageVolumePath),
-		WithLogPath(containerName))
-	return podCtx, cnID
+		WithImageVolumeMount(imageVolumeName, imageSubPath, containerPath),
+		WithLogPath(containerName),
+	)
+	cnID, err = podCtx.rSvc.CreateContainer(podCtx.id, cfg, podCtx.cfg)
+	if err != nil {
+		return podCtx, "", err
+	}
+
+	require.NoError(t, podCtx.rSvc.StartContainer(cnID))
+	return podCtx, cnID, nil
 }
 
 func TestImageVolumeCheckVolatileOption(t *testing.T) {
@@ -170,7 +261,8 @@ func TestImageVolumeCheckVolatileOption(t *testing.T) {
 	}
 
 	containerImage := images.Get(images.Alpine)
-	podCtx, _ := setupRunningContainerWithImageVolume(t, "", containerImage, containerImage, "/alpine")
+	podCtx, _, err := setupRunningContainerWithImageVolume(t, "", containerImage, containerImage, "", "/alpine")
+	require.NoError(t, err)
 	t.Cleanup(func() {
 		podCtx.stop(true)
 	})
@@ -245,7 +337,7 @@ func TestImageVolumeSetupIfContainerdRestarts(t *testing.T) {
 				alpineImage,
 				criruntime.ContainerState_CONTAINER_RUNNING,
 				WithCommand("sleep", "1d"),
-				WithImageVolumeMount(alpineImage, "/alpine-2"))
+				WithImageVolumeMount(alpineImage, "", "/alpine-2"))
 
 			mpInfo1, err := mount.Lookup(targetVolumeMount)
 			require.NoError(t, err)
@@ -255,7 +347,7 @@ func TestImageVolumeSetupIfContainerdRestarts(t *testing.T) {
 				alpineImage,
 				criruntime.ContainerState_CONTAINER_RUNNING,
 				WithCommand("sleep", "1d"),
-				WithImageVolumeMount(alpineImage, "/alpine-2"))
+				WithImageVolumeMount(alpineImage, "", "/alpine-2"))
 
 			mpInfo2, err := mount.Lookup(targetVolumeMount)
 			require.NoError(t, err)
@@ -306,7 +398,7 @@ func TestImageVolumeWithUserNamespace(t *testing.T) {
 	containerName := "test-container"
 	cfg := ContainerConfig(containerName, containerImage,
 		WithCommand("sleep", "1d"),
-		WithIDMapImageVolumeMount(imageVolumeImage, "/image-mount", uidMaps, gidMaps),
+		WithIDMapImageVolumeMount(imageVolumeImage, "", "/image-mount", uidMaps, gidMaps),
 		WithLogPath(containerName),
 		WithUserNamespace(containerID, hostID, size),
 	)

@@ -205,7 +205,7 @@ func appendCPUPodStats(podRuntimeStats *runtime.WindowsContainerStats, container
 	}
 
 	// It is possible the pod sandbox might not be populated with values if it doesn't exist
-	// HostProcess pods are an example where there is no actual pod sandbox running and therefor no stats
+	// HostProcess pods are an example where there is no actual pod sandbox running and therefore no stats
 	if podRuntimeStats.Cpu == nil {
 		podRuntimeStats.Cpu = &runtime.WindowsCpuUsage{
 			Timestamp:            timestamp.UnixNano(),
@@ -227,15 +227,9 @@ func appendMemoryPodStats(podRuntimeStats *runtime.WindowsContainerStats, contai
 	}
 
 	// It is possible the pod sandbox might not be populated with values if it doesn't exist
-	// HostProcess pods are an example where there is no actual pod sandbox running and therefor no stats
+	// HostProcess pods are an example where there is no actual pod sandbox running and therefore no stats
 	if podRuntimeStats.Memory == nil {
-		podRuntimeStats.Memory = &runtime.WindowsMemoryUsage{
-			Timestamp:         timestamp.UnixNano(),
-			WorkingSetBytes:   &runtime.UInt64Value{Value: 0},
-			AvailableBytes:    &runtime.UInt64Value{Value: 0},
-			PageFaults:        &runtime.UInt64Value{Value: 0},
-			CommitMemoryBytes: &runtime.UInt64Value{Value: 0},
-		}
+		podRuntimeStats.Memory = &runtime.WindowsMemoryUsage{Timestamp: timestamp.UnixNano()}
 	}
 
 	if containerRunTimeStats.Memory.WorkingSetBytes != nil {
@@ -245,18 +239,11 @@ func appendMemoryPodStats(podRuntimeStats *runtime.WindowsContainerStats, contai
 		podRuntimeStats.Memory.WorkingSetBytes.Value += containerRunTimeStats.Memory.WorkingSetBytes.Value
 	}
 
-	if containerRunTimeStats.Memory.AvailableBytes != nil {
-		if podRuntimeStats.Memory.AvailableBytes == nil {
-			podRuntimeStats.Memory.AvailableBytes = &runtime.UInt64Value{Value: 0}
+	if containerRunTimeStats.Memory.CommitMemoryBytes != nil {
+		if podRuntimeStats.Memory.CommitMemoryBytes == nil {
+			podRuntimeStats.Memory.CommitMemoryBytes = &runtime.UInt64Value{Value: 0}
 		}
-		podRuntimeStats.Memory.AvailableBytes.Value += containerRunTimeStats.Memory.AvailableBytes.Value
-	}
-
-	if containerRunTimeStats.Memory.PageFaults != nil {
-		if podRuntimeStats.Memory.PageFaults == nil {
-			podRuntimeStats.Memory.PageFaults = &runtime.UInt64Value{Value: 0}
-		}
-		podRuntimeStats.Memory.PageFaults.Value += containerRunTimeStats.Memory.PageFaults.Value
+		podRuntimeStats.Memory.CommitMemoryBytes.Value += containerRunTimeStats.Memory.CommitMemoryBytes.Value
 	}
 }
 
@@ -402,8 +389,15 @@ func (c *criService) saveSandBoxMetrics(sandboxID string, sandboxStats *runtime.
 func (c *criService) getSandboxPidCount(ctx context.Context, sandbox sandboxstore.Sandbox) (uint64, error) {
 	var pidCount uint64
 
+	// TODO: Stats queries should be fetched via Controller interface.
+	// We should assume use of podsandbox/ implementation.
+	container, err := c.client.LoadContainer(ctx, sandbox.ID)
+	if err != nil {
+		return 0, fmt.Errorf("failed to load container %q for sandbox: %w", sandbox.ID, err)
+	}
+
 	// get process count inside PodSandbox for Windows
-	task, err := sandbox.Container.Task(ctx, nil)
+	task, err := container.Task(ctx, nil)
 	if err != nil {
 		if errdefs.IsNotFound(err) {
 			return 0, nil

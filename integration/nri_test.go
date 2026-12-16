@@ -34,12 +34,11 @@ import (
 	"github.com/opencontainers/selinux/go-selinux"
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
 
-	cri "github.com/containerd/containerd/v2/integration/cri-api/pkg/apis"
-
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/containerd/containerd/v2/integration/images"
+	"github.com/containerd/containerd/v2/integration/remote"
 )
 
 const (
@@ -99,6 +98,258 @@ func TestNriPluginSetup(t *testing.T) {
 	tc.setup()
 }
 
+// Test that NRI request timeouts follow the plugin's failure policy.
+func TestNriPluginFailurePolicy(t *testing.T) {
+	skipNriTestIfNecessary(t)
+
+	for _, tc := range []struct {
+		name         string
+		policy       *api.FailurePolicy
+		wantRunError bool
+		wantKept     bool
+	}{
+		{
+			name: "default policy drops plugin and proceeds",
+		},
+		{
+			name:         "fail request and drop plugin",
+			policy:       &api.FailurePolicy{FailRequest: true},
+			wantRunError: true,
+		},
+		{
+			name:     "keep plugin and proceed",
+			policy:   &api.FailurePolicy{KeepConnected: true},
+			wantKept: true,
+		},
+		{
+			name:         "fail request and keep plugin connected",
+			policy:       &api.FailurePolicy{FailRequest: true, KeepConnected: true},
+			wantRunError: true,
+			wantKept:     true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				timedOut = make(chan struct{})
+				healthy  = make(chan struct{})
+				once     sync.Once
+				plugin   = &mockPlugin{
+					runPodSandbox: func(mp *mockPlugin, pod *api.PodSandbox) error {
+						switch pod.Name {
+						case "timeout-target":
+							once.Do(func() {
+								time.Sleep(mp.stub.RequestTimeout() + 250*time.Millisecond)
+								close(timedOut)
+							})
+						case "healthy-target":
+							close(healthy)
+						}
+						return nil
+					},
+				}
+				nt = &nriTest{t: t, plugins: []*mockPlugin{plugin}}
+			)
+
+			if tc.policy != nil {
+				plugin.opts = append(plugin.opts, stub.WithFailurePolicy(tc.policy))
+			}
+			nt.setup()
+			t.Cleanup(plugin.Stop)
+
+			runPod := func(name string) (string, error) {
+				return nt.runtime.RunPodSandbox(PodSandboxConfig(name, nt.namespace), *runtimeHandler)
+			}
+			cleanupPod := func(id string) {
+				t.Cleanup(func() {
+					assert.NoError(t, nt.runtime.StopPodSandbox(id))
+					assert.NoError(t, nt.runtime.RemovePodSandbox(id))
+				})
+			}
+
+			id, err := runPod("timeout-target")
+			if id != "" {
+				cleanupPod(id)
+			}
+			if tc.wantRunError {
+				require.Error(t, err, "timed-out NRI hook should fail the pod request")
+			} else {
+				require.NoError(t, err, "policy should allow the pod request")
+			}
+
+			select {
+			case <-timedOut:
+			case <-time.After(plugin.stub.RequestTimeout() + pluginSyncTimeout):
+				t.Fatal("timed-out plugin callback did not return")
+			}
+
+			if tc.wantKept {
+				id, err = runPod("healthy-target")
+				require.NoError(t, err, "kept-connected plugin should handle the next pod")
+				cleanupPod(id)
+				select {
+				case <-healthy:
+				case <-time.After(pluginSyncTimeout):
+					t.Fatal("kept-connected plugin did not receive the next request")
+				}
+			} else {
+				select {
+				case <-plugin.closedCh:
+				case <-time.After(pluginSyncTimeout):
+					t.Fatal("policy should disconnect a timed-out plugin")
+				}
+			}
+		})
+	}
+}
+
+// Test that an NRI plugin which disconnects while idle does not fail the next
+// CRI lifecycle request or prevent later plugins from receiving it.
+func TestNriPluginIdleDisconnect(t *testing.T) {
+	skipNriTestIfNecessary(t)
+
+	var (
+		nextPodEvent = make(chan struct{}, 1)
+		failing      = &mockPlugin{
+			name: "idle-disconnect-plugin",
+			opts: []stub.Option{stub.WithFailurePolicy(&api.FailurePolicy{FailRequest: true, KeepConnected: true})},
+		}
+		observer = &mockPlugin{
+			name: "observer-plugin",
+			runPodSandbox: func(_ *mockPlugin, pod *api.PodSandbox) error {
+				if pod.Name == "after-disconnect" {
+					nextPodEvent <- struct{}{}
+				}
+				return nil
+			},
+		}
+		nt = &nriTest{t: t, plugins: []*mockPlugin{failing, observer}}
+	)
+
+	nt.setup()
+	t.Cleanup(failing.Stop)
+	t.Cleanup(observer.Stop)
+
+	nt.runPod("before-disconnect")
+
+	failing.Stop()
+	select {
+	case <-failing.closedCh:
+	case <-time.After(pluginSyncTimeout):
+		t.Fatal("disconnected plugin did not stop")
+	}
+
+	// Allow the runtime-side ttrpc connection watcher to observe the idle
+	// disconnect before sending the next request.
+	time.Sleep(250 * time.Millisecond)
+
+	nt.runPod("after-disconnect")
+	select {
+	case <-nextPodEvent:
+	case <-time.After(pluginSyncTimeout):
+		t.Fatal("later plugin did not receive the request after idle disconnect")
+	}
+}
+
+// Test that fail-request timeouts stop NRI fanout during pod teardown, while
+// CRI continues the teardown operation without retrying the notification.
+func TestNriPluginFailurePolicyPodTeardown(t *testing.T) {
+	skipNriTestIfNecessary(t)
+
+	for _, target := range []string{StopPodSandbox, RemovePodSandbox} {
+		t.Run(target, func(t *testing.T) {
+			var (
+				timedOut = make(chan struct{})
+				notified = make(chan string, 4)
+				once     sync.Once
+				failing  = &mockPlugin{
+					name: "timeout-plugin",
+					opts: []stub.Option{stub.WithFailurePolicy(&api.FailurePolicy{FailRequest: true, KeepConnected: true})},
+				}
+				observer = &mockPlugin{
+					name: "observer-plugin",
+					stopPodSandbox: func(_ *mockPlugin, pod *api.PodSandbox) error {
+						notified <- StopPodSandbox
+						return nil
+					},
+					removePodSandbox: func(_ *mockPlugin, pod *api.PodSandbox) error {
+						notified <- RemovePodSandbox
+						return nil
+					},
+				}
+				nt = &nriTest{t: t, plugins: []*mockPlugin{failing, observer}}
+			)
+
+			block := func(event string) {
+				if event != target {
+					return
+				}
+				once.Do(func() {
+					time.Sleep(failing.stub.RequestTimeout() + 250*time.Millisecond)
+					close(timedOut)
+				})
+			}
+			failing.stopPodSandbox = func(_ *mockPlugin, _ *api.PodSandbox) error {
+				block(StopPodSandbox)
+				return nil
+			}
+			failing.removePodSandbox = func(_ *mockPlugin, _ *api.PodSandbox) error {
+				block(RemovePodSandbox)
+				return nil
+			}
+
+			nt.setup()
+			t.Cleanup(failing.Stop)
+			t.Cleanup(observer.Stop)
+
+			id, err := nt.runtime.RunPodSandbox(PodSandboxConfig("pod0", nt.namespace), *runtimeHandler)
+			require.NoError(t, err, "run pod sandbox")
+			removed := false
+			t.Cleanup(func() {
+				if !removed {
+					assert.NoError(t, nt.runtime.StopPodSandbox(id))
+					assert.NoError(t, nt.runtime.RemovePodSandbox(id))
+				}
+			})
+
+			if target == RemovePodSandbox {
+				require.NoError(t, nt.runtime.StopPodSandbox(id), "stop pod sandbox before removal")
+				select {
+				case event := <-notified:
+					require.Equal(t, StopPodSandbox, event, "observer should receive successful stop notification")
+				case <-time.After(pluginSyncTimeout):
+					t.Fatal("observer did not receive stop notification")
+				}
+			}
+
+			switch target {
+			case StopPodSandbox:
+				require.NoError(t, nt.runtime.StopPodSandbox(id), "CRI should continue after NRI stop timeout")
+			case RemovePodSandbox:
+				err = nt.runtime.RemovePodSandbox(id)
+				require.NoError(t, err, "CRI should continue after NRI remove timeout")
+				removed = true
+			}
+
+			select {
+			case <-timedOut:
+			case <-time.After(failing.stub.RequestTimeout() + pluginSyncTimeout):
+				t.Fatal("timed-out plugin callback did not return")
+			}
+
+			select {
+			case event := <-notified:
+				t.Fatalf("later plugin unexpectedly received %s after %s failure", event, target)
+			case <-time.After(250 * time.Millisecond):
+			}
+
+			if target == StopPodSandbox {
+				require.NoError(t, nt.runtime.RemovePodSandbox(id), "remove stopped pod sandbox")
+				removed = true
+			}
+		})
+	}
+}
+
 // Test NRI runtime/plugin state synchronization.
 func TestNriPluginSynchronization(t *testing.T) {
 	skipNriTestIfNecessary(t)
@@ -115,9 +366,9 @@ func TestNriPluginSynchronization(t *testing.T) {
 
 	tc.setup()
 
-	for i := 0; i < podCount; i++ {
+	for i := range podCount {
 		podID := tc.runPod(fmt.Sprintf("pod%d", i))
-		for j := 0; j < ctrPerPod; j++ {
+		for j := range ctrPerPod {
 			tc.startContainer(podID, fmt.Sprintf("ctr%d", j))
 		}
 	}
@@ -531,6 +782,87 @@ func TestNriLinuxMemsetAdjustmentUpdate(t *testing.T) {
 	require.Equal(t, expected, string(chk), "check result")
 }
 
+// Test pod sandbox updates received by NRI plugins.
+func TestNriUpdatePodSandbox(t *testing.T) {
+	skipNriTestIfNecessary(t)
+
+	t.Log("Test that NRI plugins receive pod sandbox updates.")
+
+	var (
+		tc = &nriTest{
+			t:       t,
+			plugins: []*mockPlugin{{}},
+		}
+		overheadMemLimit int64
+		resMemLimit      int64
+		updateMemLimit   = func(mp *mockPlugin, pod *api.PodSandbox, overhead *api.LinuxResources, res *api.LinuxResources) error {
+			overheadMemLimit = overhead.GetMemory().GetLimit().GetValue()
+			resMemLimit = res.GetMemory().GetLimit().GetValue()
+			return nil
+		}
+	)
+
+	tc.plugins[0].updatePodSandbox = updateMemLimit
+	tc.setup()
+
+	podID := tc.runPod("pod0")
+	_ = tc.startContainer(podID, "ctr0")
+
+	overhead := &runtime.LinuxContainerResources{MemoryLimitInBytes: 10}
+	res := &runtime.LinuxContainerResources{MemoryLimitInBytes: 5}
+	err := tc.runtime.UpdatePodSandboxResources(podID, overhead, res)
+	assert.NoError(tc.t, err, "update pod sandbox")
+
+	timeout := time.After(pluginSyncTimeout)
+	err = tc.plugins[0].Wait(PodSandboxEvent(tc.plugins[0].pods[podID], UpdatePodSandbox), timeout)
+	assert.NoError(tc.t, err, "wait for update pod sandbox")
+
+	err = tc.plugins[0].Wait(PodSandboxEvent(tc.plugins[0].pods[podID], PostUpdatePodSandbox), timeout)
+	assert.NoError(tc.t, err, "wait for post update pod sandbox")
+
+	assert.Equal(t, overheadMemLimit, overhead.MemoryLimitInBytes)
+	assert.Equal(t, resMemLimit, res.MemoryLimitInBytes)
+}
+
+// Test pod sandbox resource updates persist across containerd restarts.
+func TestUpdatePodSandboxWithRestart(t *testing.T) {
+	skipNriTestIfNecessary(t)
+
+	t.Log("Test that pod sandbox resource updates persist across containerd restarts.")
+
+	tc := &nriTest{
+		t: t,
+	}
+	tc.setup()
+
+	podID := tc.runPod("pod0")
+	_ = tc.startContainer(podID, "ctr0")
+
+	overhead := &runtime.LinuxContainerResources{MemoryLimitInBytes: 10}
+	res := &runtime.LinuxContainerResources{MemoryLimitInBytes: 5}
+	err := tc.runtime.UpdatePodSandboxResources(podID, overhead, res)
+	assert.NoError(tc.t, err, "update pod sandbox")
+
+	t.Logf("Verify sandbox resources are updated before restart")
+	_, info, err := SandboxInfo(podID)
+	require.NoError(t, err)
+	require.NotNil(t, info.Resources)
+	require.NotNil(t, info.Overhead)
+	assert.Equal(t, res.MemoryLimitInBytes, info.Resources.GetLinux().GetMemoryLimitInBytes())
+	assert.Equal(t, overhead.MemoryLimitInBytes, info.Overhead.GetLinux().GetMemoryLimitInBytes())
+
+	t.Logf("Restart containerd")
+	RestartContainerd(t, syscall.SIGTERM)
+
+	t.Logf("Verify sandbox resources are still updated after restart")
+	_, info, err = SandboxInfo(podID)
+	require.NoError(t, err)
+	require.NotNil(t, info.Resources)
+	require.NotNil(t, info.Overhead)
+	assert.Equal(t, res.MemoryLimitInBytes, info.Resources.GetLinux().GetMemoryLimitInBytes())
+	assert.Equal(t, overhead.MemoryLimitInBytes, info.Overhead.GetLinux().GetMemoryLimitInBytes())
+}
+
 // Test NRI vs. containerd restart.
 func TestNriPluginContainerdRestart(t *testing.T) {
 	skipNriTestIfNecessary(t)
@@ -547,9 +879,9 @@ func TestNriPluginContainerdRestart(t *testing.T) {
 
 	tc.setup()
 
-	for i := 0; i < podCount; i++ {
+	for i := range podCount {
 		podID := tc.runPod(fmt.Sprintf("pod%d", i))
-		for j := 0; j < ctrPerPod; j++ {
+		for j := range ctrPerPod {
 			tc.startContainer(podID, fmt.Sprintf("ctr%d", j))
 		}
 	}
@@ -590,7 +922,7 @@ type nriTest struct {
 	t         *testing.T
 	name      string
 	prefix    string
-	runtime   cri.RuntimeService
+	runtime   *remote.RuntimeService
 	plugins   []*mockPlugin
 	namespace string
 	sbCfg     map[string]*runtime.PodSandboxConfig
@@ -701,23 +1033,28 @@ type mockPlugin struct {
 	idx  string
 	stub stub.Stub
 	mask stub.EventMask
+	opts []stub.Option
 
 	q    *eventQ
 	pods map[string]*api.PodSandbox
 	ctrs map[string]*api.Container
 
-	closed              bool
-	namespace           string
-	logf                func(string, ...interface{})
-	synchronize         func(*mockPlugin, []*api.PodSandbox, []*api.Container) ([]*api.ContainerUpdate, error)
-	runPodSandbox       func(*mockPlugin, *api.PodSandbox) error
-	stopPodSandbox      func(*mockPlugin, *api.PodSandbox) error
-	removePodSandbox    func(*mockPlugin, *api.PodSandbox) error
-	createContainer     func(*mockPlugin, *api.PodSandbox, *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error)
-	postCreateContainer func(*mockPlugin, *api.PodSandbox, *api.Container)
-	updateContainer     func(*mockPlugin, *api.PodSandbox, *api.Container) ([]*api.ContainerUpdate, error)
-	postUpdateContainer func(*mockPlugin, *api.PodSandbox, *api.Container)
-	stopContainer       func(*mockPlugin, *api.PodSandbox, *api.Container) ([]*api.ContainerUpdate, error)
+	closed               bool
+	closedCh             chan struct{}
+	closedOnce           sync.Once
+	namespace            string
+	logf                 func(string, ...any)
+	synchronize          func(*mockPlugin, []*api.PodSandbox, []*api.Container) ([]*api.ContainerUpdate, error)
+	runPodSandbox        func(*mockPlugin, *api.PodSandbox) error
+	updatePodSandbox     func(*mockPlugin, *api.PodSandbox, *api.LinuxResources, *api.LinuxResources) error
+	postUpdatePodSandbox func(*mockPlugin, *api.PodSandbox) error
+	stopPodSandbox       func(*mockPlugin, *api.PodSandbox) error
+	removePodSandbox     func(*mockPlugin, *api.PodSandbox) error
+	createContainer      func(*mockPlugin, *api.PodSandbox, *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error)
+	postCreateContainer  func(*mockPlugin, *api.PodSandbox, *api.Container)
+	updateContainer      func(*mockPlugin, *api.PodSandbox, *api.Container) ([]*api.ContainerUpdate, error)
+	postUpdateContainer  func(*mockPlugin, *api.PodSandbox, *api.Container)
+	stopContainer        func(*mockPlugin, *api.PodSandbox, *api.Container) ([]*api.ContainerUpdate, error)
 }
 
 func (m *mockPlugin) Start() error {
@@ -733,6 +1070,8 @@ func (m *mockPlugin) Start() error {
 	if m.mask == 0 {
 		m.mask.Set(
 			api.Event_RUN_POD_SANDBOX,
+			api.Event_UPDATE_POD_SANDBOX,
+			api.Event_POST_UPDATE_POD_SANDBOX,
 			api.Event_STOP_POD_SANDBOX,
 			api.Event_REMOVE_POD_SANDBOX,
 			api.Event_CREATE_CONTAINER,
@@ -746,18 +1085,20 @@ func (m *mockPlugin) Start() error {
 		)
 	}
 
-	m.stub, err = stub.New(m,
+	opts := []stub.Option{
 		stub.WithPluginName(m.name),
 		stub.WithPluginIdx(m.idx),
 		stub.WithSocketPath(nriTestSocket),
 		stub.WithOnClose(m.onClose),
-	)
+	}
+	opts = append(opts, m.opts...)
+	m.stub, err = stub.New(m, opts...)
 	if err != nil {
 		return err
 	}
 
 	if m.logf == nil {
-		m.logf = func(format string, args ...interface{}) {
+		m.logf = func(format string, args ...any) {
 			fmt.Printf(format+"\n", args...)
 		}
 	}
@@ -767,6 +1108,12 @@ func (m *mockPlugin) Start() error {
 	}
 	if m.runPodSandbox == nil {
 		m.runPodSandbox = nopRunPodSandbox
+	}
+	if m.updatePodSandbox == nil {
+		m.updatePodSandbox = nopUpdatePodSandbox
+	}
+	if m.postUpdatePodSandbox == nil {
+		m.postUpdatePodSandbox = nopPostUpdatePodSandbox
 	}
 	if m.stopPodSandbox == nil {
 		m.stopPodSandbox = nopStopPodSandbox
@@ -793,6 +1140,7 @@ func (m *mockPlugin) Start() error {
 	m.q = &eventQ{}
 	m.pods = make(map[string]*api.PodSandbox)
 	m.ctrs = make(map[string]*api.Container)
+	m.closedCh = make(chan struct{})
 
 	err = m.stub.Start(context.Background())
 	if err != nil {
@@ -811,6 +1159,7 @@ func (m *mockPlugin) Stop() {
 
 func (m *mockPlugin) onClose() {
 	m.closed = true
+	m.closedOnce.Do(func() { close(m.closedCh) })
 	if m.stub != nil {
 		m.stub.Stop()
 		m.stub.Wait()
@@ -821,7 +1170,7 @@ func (m *mockPlugin) inNamespace(namespace string) bool {
 	return strings.HasPrefix(namespace, m.namespace)
 }
 
-func (m *mockPlugin) Log(format string, args ...interface{}) {
+func (m *mockPlugin) Log(format string, args ...any) {
 	m.logf(fmt.Sprintf("[plugin:%s-%s] ", m.idx, m.name)+format, args...)
 }
 
@@ -858,6 +1207,28 @@ func (m *mockPlugin) RunPodSandbox(ctx context.Context, pod *api.PodSandbox) err
 	m.pods[pod.Id] = pod
 	m.q.Add(PodSandboxEvent(pod, RunPodSandbox))
 	return m.runPodSandbox(m, pod)
+}
+
+func (m *mockPlugin) UpdatePodSandbox(ctx context.Context, pod *api.PodSandbox, overhead *api.LinuxResources, res *api.LinuxResources) error {
+	if !m.inNamespace(pod.Namespace) {
+		return nil
+	}
+
+	m.Log("UpdatePodSandbox %s/%s", pod.Namespace, pod.Name)
+	m.pods[pod.Id] = pod
+	m.q.Add(PodSandboxEvent(pod, UpdatePodSandbox))
+	return m.updatePodSandbox(m, pod, overhead, res)
+}
+
+func (m *mockPlugin) PostUpdatePodSandbox(ctx context.Context, pod *api.PodSandbox) error {
+	if !m.inNamespace(pod.Namespace) {
+		return nil
+	}
+
+	m.Log("PostUpdatePodSandbox %s/%s", pod.Namespace, pod.Name)
+	m.pods[pod.Id] = pod
+	m.q.Add(PodSandboxEvent(pod, PostUpdatePodSandbox))
+	return m.postUpdatePodSandbox(m, pod)
 }
 
 func (m *mockPlugin) StopPodSandbox(ctx context.Context, pod *api.PodSandbox) error {
@@ -994,6 +1365,14 @@ func nopRunPodSandbox(*mockPlugin, *api.PodSandbox) error {
 	return nil
 }
 
+func nopUpdatePodSandbox(*mockPlugin, *api.PodSandbox, *api.LinuxResources, *api.LinuxResources) error {
+	return nil
+}
+
+func nopPostUpdatePodSandbox(*mockPlugin, *api.PodSandbox) error {
+	return nil
+}
+
 func nopStopPodSandbox(*mockPlugin, *api.PodSandbox) error {
 	return nil
 }
@@ -1031,17 +1410,19 @@ const (
 	Disconnected = "closed"
 	Stopped      = "stopped"
 
-	RunPodSandbox       = "RunPodSandbox"
-	StopPodSandbox      = "StopPodSandbox"
-	RemovePodSandbox    = "RemovePodSandbox"
-	CreateContainer     = "CreateContainer"
-	StartContainer      = "StartContainer"
-	UpdateContainer     = "UpdateContainer"
-	StopContainer       = "StopContainer"
-	RemoveContainer     = "RemoveContainer"
-	PostCreateContainer = "PostCreateContainer"
-	PostStartContainer  = "PostStartContainer"
-	PostUpdateContainer = "PostUpdateContainer"
+	RunPodSandbox        = "RunPodSandbox"
+	UpdatePodSandbox     = "UpdatePodSandbox"
+	PostUpdatePodSandbox = "PostUpdatePodSandbox"
+	StopPodSandbox       = "StopPodSandbox"
+	RemovePodSandbox     = "RemovePodSandbox"
+	CreateContainer      = "CreateContainer"
+	StartContainer       = "StartContainer"
+	UpdateContainer      = "UpdateContainer"
+	StopContainer        = "StopContainer"
+	RemoveContainer      = "RemoveContainer"
+	PostCreateContainer  = "PostCreateContainer"
+	PostStartContainer   = "PostStartContainer"
+	PostUpdateContainer  = "PostUpdateContainer"
 
 	Error   = "Error"
 	Timeout = ""
@@ -1251,7 +1632,7 @@ func getXxxset(t *testing.T, kind, path string) []string {
 		return nil
 	}
 
-	for _, rng := range strings.Split(strings.TrimSpace(string(data)), ",") {
+	for rng := range strings.SplitSeq(strings.TrimSpace(string(data)), ",") {
 		var (
 			lo int
 			hi = -1

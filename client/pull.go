@@ -97,6 +97,12 @@ func (c *Client) Pull(ctx context.Context, ref string, opts ...RemoteOpt) (_ Ima
 			return nil, fmt.Errorf("unable to resolve snapshotter: %w", err)
 		}
 		span.SetAttributes(tracing.Attribute("snapshotter.name", snapshotterName))
+
+		snCapabilities, err := c.GetSnapshotterCapabilities(ctx, snapshotterName)
+		if err != nil {
+			return nil, fmt.Errorf("unable to get snapshotter capabilities: %w", err)
+		}
+
 		var uconfig UnpackConfig
 		for _, opt := range pullCtx.UnpackOpts {
 			if err := opt(ctx, &uconfig); err != nil {
@@ -110,16 +116,23 @@ func (c *Client) Pull(ctx context.Context, ref string, opts ...RemoteOpt) (_ Ima
 
 		// Check client Unpack config
 		platform := unpack.Platform{
-			Platform:       platformMatcher,
-			SnapshotterKey: snapshotterName,
-			Snapshotter:    c.SnapshotService(snapshotterName),
-			SnapshotOpts:   append(pullCtx.SnapshotterOpts, uconfig.SnapshotOpts...),
-			Applier:        c.DiffService(),
-			ApplyOpts:      uconfig.ApplyOpts,
+			Platform:                platformMatcher,
+			SnapshotterKey:          snapshotterName,
+			Snapshotter:             c.SnapshotService(snapshotterName),
+			SnapshotOpts:            append(pullCtx.SnapshotterOpts, uconfig.SnapshotOpts...),
+			Applier:                 c.DiffService(),
+			ApplyOpts:               uconfig.ApplyOpts,
+			SnapshotterCapabilities: snCapabilities,
 		}
 		uopts := []unpack.UnpackerOpt{unpack.WithUnpackPlatform(platform)}
+		if uconfig.FetchAllContent {
+			uopts = append(uopts, unpack.WithFetchAllContent())
+		}
 		if uconfig.DuplicationSuppressor != nil {
 			uopts = append(uopts, unpack.WithDuplicationSuppressor(uconfig.DuplicationSuppressor))
+		}
+		if uconfig.Limiter != nil {
+			uopts = append(uopts, unpack.WithUnpackLimiter(uconfig.Limiter))
 		}
 		unpacker, err = unpack.NewUnpacker(ctx, c.ContentStore(), uopts...)
 		if err != nil {
@@ -157,6 +170,7 @@ func (c *Client) Pull(ctx context.Context, ref string, opts ...RemoteOpt) (_ Ima
 			unpackSpan.End()
 			return nil, err
 		}
+		unpackSpan.SetAttributes(tracing.Attribute("unpack.count", ur.Unpacks))
 		unpackSpan.End()
 	}
 
@@ -187,6 +201,12 @@ func (c *Client) fetch(ctx context.Context, rCtx *RemoteContext, ref string, lim
 	if err != nil {
 		return images.Image{}, fmt.Errorf("failed to resolve reference %q: %w", ref, err)
 	}
+	span.SetAttributes(
+		tracing.Attribute("container.image.ref", ref),
+		tracing.Attribute("image.name", name),
+		tracing.Attribute("target.mediaType", desc.MediaType),
+		tracing.Attribute("image.digest", desc.Digest.String()),
+	)
 
 	fetcher, err := rCtx.Resolver.Fetcher(ctx, name)
 	if err != nil {
@@ -207,6 +227,9 @@ func (c *Client) fetch(ctx context.Context, rCtx *RemoteContext, ref string, lim
 	}
 	// Get all the children for a descriptor
 	childrenHandler := images.ChildrenHandler(store)
+	if rCtx.ReferrersProvider != nil {
+		childrenHandler = images.SetReferrers(rCtx.ReferrersProvider, childrenHandler)
+	}
 	// Set any children labels for that content
 	childrenHandler = images.SetChildrenMappedLabels(store, childrenHandler, rCtx.ChildLabelMap)
 	if rCtx.AllMetadata {
@@ -255,12 +278,20 @@ func (c *Client) fetch(ctx context.Context, rCtx *RemoteContext, ref string, lim
 		handler = rCtx.HandlerWrapper(handler)
 	}
 
-	if err := images.Dispatch(ctx, handler, limiter, desc); err != nil {
+	dispatchCtx, dispatchSpan := tracing.StartSpan(ctx, tracing.Name(pullSpanPrefix, "dispatch"))
+	err = images.Dispatch(dispatchCtx, handler, limiter, desc)
+	dispatchSpan.SetStatus(err)
+	dispatchSpan.End()
+	if err != nil {
 		return images.Image{}, err
 	}
 
 	if isConvertible {
-		if desc, err = converterFunc(ctx, desc); err != nil {
+		convertCtx, convertSpan := tracing.StartSpan(ctx, tracing.Name(pullSpanPrefix, "convert_manifest"))
+		desc, err = converterFunc(convertCtx, desc)
+		convertSpan.SetStatus(err)
+		convertSpan.End()
+		if err != nil {
 			return images.Image{}, err
 		}
 	}

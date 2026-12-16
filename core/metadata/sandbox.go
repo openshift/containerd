@@ -55,8 +55,10 @@ func (s *sandboxStore) Create(ctx context.Context, sandbox api.Sandbox) (api.San
 	ctx, span := tracing.StartSpan(ctx,
 		tracing.Name(spanSandboxPrefix, "Create"),
 		tracing.WithAttribute("sandbox.id", sandbox.ID),
+		tracing.WithNamespace(ctx),
 	)
 	defer span.End()
+
 	ns, err := namespaces.NamespaceRequired(ctx)
 	if err != nil {
 		return api.Sandbox{}, err
@@ -95,8 +97,10 @@ func (s *sandboxStore) Update(ctx context.Context, sandbox api.Sandbox, fieldpat
 	ctx, span := tracing.StartSpan(ctx,
 		tracing.Name(spanSandboxPrefix, "Update"),
 		tracing.WithAttribute("sandbox.id", sandbox.ID),
+		tracing.WithNamespace(ctx),
 	)
 	defer span.End()
+
 	ns, err := namespaces.NamespaceRequired(ctx)
 	if err != nil {
 		return api.Sandbox{}, err
@@ -253,8 +257,10 @@ func (s *sandboxStore) Delete(ctx context.Context, id string) error {
 	ctx, span := tracing.StartSpan(ctx,
 		tracing.Name(spanSandboxPrefix, "Delete"),
 		tracing.WithAttribute("sandbox.id", id),
+		tracing.WithNamespace(ctx),
 	)
 	defer span.End()
+
 	ns, err := namespaces.NamespaceRequired(ctx)
 	if err != nil {
 		return err
@@ -365,9 +371,14 @@ func (s *sandboxStore) read(parent *bbolt.Bucket, id []byte) (api.Sandbox, error
 		return api.Sandbox{}, err
 	}
 
-	inst.Spec, err = boltutil.ReadAny(bucket, bucketKeySpec)
+	spec, err := boltutil.ReadAny(bucket, bucketKeySpec)
 	if err != nil {
 		return api.Sandbox{}, err
+	}
+	// Avoid assigning a typed-nil (*anypb.Any)(nil) to the typeurl.Any interface,
+	// which would produce a non-nil interface value that fails type-URL lookup.
+	if spec != nil {
+		inst.Spec = spec
 	}
 
 	runtimeBucket := bucket.Bucket(bucketKeyRuntime)
@@ -376,9 +387,12 @@ func (s *sandboxStore) read(parent *bbolt.Bucket, id []byte) (api.Sandbox, error
 	}
 
 	inst.Runtime.Name = string(runtimeBucket.Get(bucketKeyName))
-	inst.Runtime.Options, err = boltutil.ReadAny(runtimeBucket, bucketKeyOptions)
+	runtimeOpts, err := boltutil.ReadAny(runtimeBucket, bucketKeyOptions)
 	if err != nil {
 		return api.Sandbox{}, err
+	}
+	if runtimeOpts != nil {
+		inst.Runtime.Options = runtimeOpts
 	}
 
 	inst.Extensions, err = boltutil.ReadExtensions(bucket)

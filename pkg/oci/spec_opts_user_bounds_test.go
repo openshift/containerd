@@ -1,5 +1,3 @@
-//go:build !windows
-
 /*
    Copyright The containerd Authors.
 
@@ -20,18 +18,21 @@ package oci
 
 import (
 	"bytes"
-	"os"
-	"path/filepath"
-	"syscall"
+	"errors"
+	"io/fs"
 	"testing"
+	"testing/fstest"
+	"time"
 
 	"github.com/moby/sys/user"
 	"github.com/stretchr/testify/assert"
 )
 
-// TestOpenBoundedUserFileCapsReads asserts the boundary behavior of the read
-// cap: well below, ending exactly at, and past maxUserFileBytes.
-func TestOpenBoundedUserFileCapsReads(t *testing.T) {
+// TestOpenUserFileCapsReads asserts the boundary behavior of the read cap:
+// well below, ending exactly at, and past maxUserFileBytes.
+//
+// Regression test for CVE-2026-47262 / GHSA-jpcc-p29g-p8mq
+func TestOpenUserFileCapsReads(t *testing.T) {
 	t.Parallel()
 
 	beyond := []byte("\nbeyond:x:42:\n")
@@ -61,16 +62,18 @@ func TestOpenBoundedUserFileCapsReads(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			root := t.TempDir()
-			if err := os.MkdirAll(filepath.Join(root, "etc"), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			data := append(bytes.Repeat([]byte{0}, tc.padBytes), beyond...)
-			if err := os.WriteFile(filepath.Join(root, "etc", "group"), data, 0o644); err != nil {
-				t.Fatal(err)
+			pattern := []byte("# padding\n")
+			pad := bytes.Repeat(pattern, (tc.padBytes+len(pattern)-1)/len(pattern))[:tc.padBytes]
+			if len(pad) > 0 {
+				pad[len(pad)-1] = '\n'
 			}
 
-			gids, err := getSupplementalGroupsFromPath(root, func(g user.Group) bool {
+			data := append(pad, beyond...)
+			fsys := fstest.MapFS{
+				"etc/group": &fstest.MapFile{Data: data, Mode: 0o644},
+			}
+
+			gids, err := getSupplementalGroupsFromFS(fsys, func(g user.Group) bool {
 				return g.Name == "beyond"
 			})
 			if tc.wantErr {
@@ -83,19 +86,69 @@ func TestOpenBoundedUserFileCapsReads(t *testing.T) {
 	}
 }
 
-// TestOpenBoundedUserFileRejectsNonRegularFiles verifies that non-regular
-// files are refused before any byte is read from them.
-func TestOpenBoundedUserFileRejectsNonRegularFiles(t *testing.T) {
+// TestOpenUserFileRejectsNonRegularFiles verifies that non-regular files
+// are refused before any byte is read from them.
+func TestOpenUserFileRejectsNonRegularFiles(t *testing.T) {
 	t.Parallel()
 
-	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, "etc"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := syscall.Mkfifo(filepath.Join(root, "etc", "group"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	for _, tc := range []struct {
+		name string
+		mode fs.FileMode
+	}{
+		{name: "char device", mode: fs.ModeDevice | fs.ModeCharDevice | 0o666},
+		{name: "socket", mode: fs.ModeSocket | 0o666},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	_, err := getSupplementalGroupsFromPath(root, nil)
-	assert.ErrorContains(t, err, "not a regular file")
+			f := &nonRegularFile{mode: tc.mode}
+			rootFS := singleFileFS{name: "etc/group", file: f}
+
+			_, err := getSupplementalGroupsFromFS(rootFS, nil)
+			assert.Error(t, err)
+			assert.False(t, f.readCalled, "Read should not be called on non-regular file")
+		})
+	}
+}
+
+// nonRegularFile implements fs.File and reports a configurable non-regular
+// mode via Stat.
+type nonRegularFile struct {
+	mode       fs.FileMode
+	readCalled bool
+}
+
+func (f *nonRegularFile) Read([]byte) (int, error) {
+	f.readCalled = true
+	return 0, errors.New("read should not be called on non-regular file")
+}
+
+func (f *nonRegularFile) Stat() (fs.FileInfo, error) {
+	return nonRegularFileInfo{mode: f.mode}, nil
+}
+func (f *nonRegularFile) Close() error { return nil }
+
+type nonRegularFileInfo struct {
+	mode fs.FileMode
+}
+
+func (nonRegularFileInfo) Name() string        { return "group" }
+func (nonRegularFileInfo) Size() int64         { return 0 }
+func (i nonRegularFileInfo) Mode() fs.FileMode { return i.mode }
+func (nonRegularFileInfo) ModTime() time.Time  { return time.Time{} }
+func (nonRegularFileInfo) IsDir() bool         { return false }
+func (nonRegularFileInfo) Sys() any            { return nil }
+
+// singleFileFS routes a single name to a single fs.File and returns
+// fs.ErrNotExist for everything else.
+type singleFileFS struct {
+	name string
+	file fs.File
+}
+
+func (s singleFileFS) Open(name string) (fs.File, error) {
+	if name == s.name {
+		return s.file, nil
+	}
+	return nil, fs.ErrNotExist
 }

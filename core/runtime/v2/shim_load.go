@@ -22,14 +22,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
 
 	"github.com/containerd/containerd/v2/core/mount"
-	"github.com/containerd/containerd/v2/internal/cleanup"
+	runtimeapi "github.com/containerd/containerd/v2/core/runtime"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/pkg/timeout"
+	"golang.org/x/sync/errgroup"
 )
 
 // LoadExistingShims loads existing shims from the path specified by stateDir
@@ -72,6 +74,9 @@ func (m *ShimManager) loadShims(ctx context.Context, stateDir string) error {
 	if err != nil {
 		return err
 	}
+	eg, ctx2 := errgroup.WithContext(ctx)
+	eg.SetLimit(runtime.GOMAXPROCS(0))
+	var errLoad error
 	for _, sd := range shimDirs {
 		if !sd.IsDir() {
 			continue
@@ -83,37 +88,41 @@ func (m *ShimManager) loadShims(ctx context.Context, stateDir string) error {
 		}
 		bundle, err := LoadBundle(ctx, stateDir, id)
 		if err != nil {
+			errLoad = err
 			// fine to return error here, it is a programmer error if the context
 			// does not have a namespace
-			return err
+			break
 		}
-		// fast path
-		f, err := os.Open(bundle.Path)
-		if err != nil {
-			bundle.Delete()
-			log.G(ctx).WithError(err).Errorf("fast path read bundle path for %s", bundle.Path)
-			continue
-		}
+		eg.Go(func() error {
+			// fast path
+			f, err := os.Open(bundle.Path)
+			if err != nil {
+				bundle.Delete()
+				log.G(ctx2).WithError(err).Errorf("fast path read bundle path for %s", bundle.Path)
+				return nil
+			}
 
-		bf, err := f.Readdirnames(-1)
-		f.Close()
-		if err != nil {
-			bundle.Delete()
-			log.G(ctx).WithError(err).Errorf("fast path read bundle path for %s", bundle.Path)
-			continue
-		}
-		if len(bf) == 0 {
-			bundle.Delete()
-			continue
-		}
-		if err := m.loadShim(ctx, bundle); err != nil {
-			log.G(ctx).WithError(err).Errorf("failed to load shim %s", bundle.Path)
-			bundle.Delete()
-			continue
-		}
-
+			bf, err := f.Readdirnames(-1)
+			f.Close()
+			if err != nil {
+				bundle.Delete()
+				log.G(ctx2).WithError(err).Errorf("fast path read bundle path for %s", bundle.Path)
+				return nil
+			}
+			if len(bf) == 0 {
+				bundle.Delete()
+				return nil
+			}
+			if err := m.loadShim(ctx2, bundle); err != nil {
+				log.G(ctx2).WithError(err).Errorf("failed to load shim %s", bundle.Path)
+				bundle.Delete()
+				return nil
+			}
+			return nil
+		})
 	}
-	return nil
+	_ = eg.Wait()
+	return errLoad
 }
 
 func (m *ShimManager) loadShim(ctx context.Context, bundle *Bundle) error {
@@ -121,6 +130,13 @@ func (m *ShimManager) loadShim(ctx context.Context, bundle *Bundle) error {
 		runtime string
 		id      = bundle.ID
 	)
+
+	// One budget for the whole load: shims are loaded during plugin
+	// initialization, so a shim that never answers would otherwise stall
+	// containerd startup. Nested timeouts can only shorten a deadline, so this
+	// bounds the load however many calls it makes.
+	ctx, cancel := timeout.WithContext(ctx, loadTimeout)
+	defer cancel()
 
 	// If we're on 1.6+ and specified custom path to the runtime binary, path will be saved in 'shim-binary-path' file.
 	if data, err := os.ReadFile(filepath.Join(bundle.Path, "shim-binary-path")); err == nil {
@@ -142,30 +158,26 @@ func (m *ShimManager) loadShim(ctx context.Context, bundle *Bundle) error {
 		runtime = container.Runtime.Name
 	}
 
-	runtime, err := m.resolveRuntimePath(runtime)
-	if err != nil {
-		bundle.Delete()
-
-		return fmt.Errorf("failed to resolve runtime path: %w", err)
-	}
+	runtime = m.resolveLoadRuntime(ctx, id, runtime)
 
 	binaryCall := shimBinary(bundle,
 		shimBinaryConfig{
 			runtime:      runtime,
 			address:      m.containerdAddress,
 			ttrpcAddress: m.containerdTTRPCAddress,
+			socketDir:    m.socketDir,
 			env:          m.env,
 		})
 	// TODO: It seems we can only call loadShim here if it is a sandbox shim?
 	shim, err := loadShimTask(ctx, bundle, func() {
 		log.G(ctx).WithField("id", id).Info("shim disconnected")
 
-		cleanupAfterDeadShim(cleanup.Background(ctx), id, m.shims, m.events, binaryCall)
+		cleanupAfterDeadShim(context.WithoutCancel(ctx), id, m.shims, m.events, binaryCall)
 		// Remove self from the runtime task list.
 		m.shims.Delete(ctx, id)
 	})
 	if err != nil {
-		cleanupAfterDeadShim(ctx, id, m.shims, m.events, binaryCall)
+		cleanupAfterDeadShim(context.WithoutCancel(ctx), id, m.shims, m.events, binaryCall)
 		return fmt.Errorf("unable to load shim %q: %w", id, err)
 	}
 
@@ -179,16 +191,33 @@ func (m *ShimManager) loadShim(ctx context.Context, bundle *Bundle) error {
 
 	_, sgetErr := m.sandboxStore.Get(ctx, id)
 	pInfo, pidErr := shim.Pids(ctx)
-	if sgetErr != nil && errors.Is(sgetErr, errdefs.ErrNotFound) && (len(pInfo) == 0 || errors.Is(pidErr, errdefs.ErrNotFound)) {
-		log.G(ctx).WithField("id", id).Info("cleaning leaked shim process")
-		// We are unable to get Pids from the shim and it's not a sandbox
-		// shim. We should clean it up her.
-		// No need to do anything for removeTask since we never added this shim.
-		shim.delete(ctx, false, func(ctx context.Context, id string) {})
+	if shouldCleanupShim(sgetErr, pidErr, pInfo) {
+		logEntry := log.G(ctx).WithField("id", id)
+		if pidErr != nil {
+			logEntry = logEntry.WithError(pidErr)
+		}
+		logEntry.Info("cleaning leaked shim process")
+		if err := cleanupShimTask(ctx, shim); err != nil && !errdefs.IsNotFound(err) {
+			// Returning an error makes loadShims remove the bundle; a shim we
+			// cannot reap would otherwise be reloaded on every start.
+			return fmt.Errorf("failed to clean up leaked shim %q: %w", id, err)
+		}
 	} else {
+		if pidErr != nil {
+			log.G(ctx).WithField("id", id).WithError(pidErr).Warn("failed to query shim pids, keeping shim registered")
+		}
 		m.shims.Add(ctx, shim.ShimInstance)
 	}
 	return nil
+}
+
+// shouldCleanupShim determines whether or not a shim is in such a state that
+// we should reap it. To be reapable we confirm that it is not a sandbox shim
+// and it has no pids running
+func shouldCleanupShim(sgetErr, pidErr error, pInfo []runtimeapi.ProcessInfo) bool {
+	return errors.Is(sgetErr, errdefs.ErrNotFound) &&
+		(errors.Is(pidErr, errdefs.ErrNotFound) ||
+			(pidErr == nil && len(pInfo) == 0))
 }
 
 func loadShimTask(ctx context.Context, bundle *Bundle, onClose func()) (_ *shimTask, retErr error) {
@@ -201,9 +230,6 @@ func loadShimTask(ctx context.Context, bundle *Bundle, onClose func()) (_ *shimT
 	if err != nil {
 		return nil, err
 	}
-
-	ctx, cancel := timeout.WithContext(ctx, loadTimeout)
-	defer cancel()
 
 	if _, err := s.PID(ctx); err != nil {
 		if !errdefs.IsNotImplemented(err) {
@@ -238,6 +264,9 @@ func (m *ShimManager) cleanupWorkDirs(ctx context.Context, rootDir string) error
 
 	f, err := os.Open(filepath.Join(rootDir, ns))
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return err
 	}
 	defer f.Close()
@@ -259,4 +288,35 @@ func (m *ShimManager) cleanupWorkDirs(ctx context.Context, rootDir string) error
 		}
 	}
 	return nil
+}
+
+// resolveLoadRuntime returns the shim binary to use for a loaded bundle.
+// Reconnecting to a live shim does not need its binary, only cleaning up a
+// dead one does. If the recorded path is gone, try the runtime name from
+// metadata, else keep the recorded path and still try to connect.
+func (m *ShimManager) resolveLoadRuntime(ctx context.Context, id, recorded string) string {
+	runtime, err := m.resolveRuntimePath(recorded)
+	if err == nil {
+		return runtime
+	}
+	if name := m.metadataRuntimeName(ctx, id); name != "" && name != recorded {
+		if runtime, rerr := m.resolveRuntimePath(name); rerr == nil {
+			log.G(ctx).WithFields(log.Fields{"id": id, "old": recorded, "new": runtime}).Info("shim binary path changed, using the resolved runtime")
+			return runtime
+		}
+	}
+	log.G(ctx).WithError(err).WithField("id", id).Warn("failed to resolve shim binary path, trying to reconnect anyway")
+	return recorded
+}
+
+// metadataRuntimeName returns the runtime name recorded for a container, or
+// for a sandbox when there is no container. It returns "" if neither exists.
+func (m *ShimManager) metadataRuntimeName(ctx context.Context, id string) string {
+	if c, err := m.containers.Get(ctx, id); err == nil {
+		return c.Runtime.Name
+	}
+	if sb, err := m.sandboxStore.Get(ctx, id); err == nil {
+		return sb.Runtime.Name
+	}
+	return ""
 }

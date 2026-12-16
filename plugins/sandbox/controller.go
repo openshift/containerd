@@ -50,7 +50,7 @@ func init() {
 			plugins.ShimPlugin,
 			plugins.EventPlugin,
 		},
-		InitFn: func(ic *plugin.InitContext) (interface{}, error) {
+		InitFn: func(ic *plugin.InitContext) (any, error) {
 			shimPlugin, err := ic.GetSingle(plugins.ShimPlugin)
 			if err != nil {
 				return nil, err
@@ -157,11 +157,12 @@ func (c *controllerLocal) Create(ctx context.Context, info sandbox.Sandbox, opts
 	}
 
 	if _, err := svc.CreateSandbox(ctx, &runtimeAPI.CreateSandboxRequest{
-		SandboxID:  sandboxID,
-		BundlePath: shim.Bundle(),
-		Rootfs:     mount.ToProto(coptions.Rootfs),
-		Options:    typeurl.MarshalProto(coptions.Options),
-		NetnsPath:  coptions.NetNSPath,
+		SandboxID:   sandboxID,
+		BundlePath:  shim.Bundle(),
+		Rootfs:      mount.ToProto(coptions.Rootfs),
+		Options:     typeurl.MarshalProto(coptions.Options),
+		NetnsPath:   coptions.NetNSPath,
+		Annotations: coptions.Annotations,
 	}); err != nil {
 		c.cleanupShim(ctx, sandboxID, svc)
 		return fmt.Errorf("failed to create sandbox %s: %w", sandboxID, errgrpc.ToNative(err))
@@ -193,6 +194,7 @@ func (c *controllerLocal) Start(ctx context.Context, sandboxID string) (sandbox.
 		Address:   address,
 		Version:   uint32(version),
 		CreatedAt: resp.GetCreatedAt().AsTime(),
+		Spec:      resp.GetSpec(),
 	}, nil
 }
 
@@ -329,7 +331,7 @@ func (c *controllerLocal) Metrics(ctx context.Context, sandboxID string) (*types
 	req := &runtimeAPI.SandboxMetricsRequest{SandboxID: sandboxID}
 	resp, err := sb.SandboxMetrics(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, errgrpc.ToNative(err)
 	}
 	return resp.Metrics, nil
 }
@@ -337,8 +339,25 @@ func (c *controllerLocal) Metrics(ctx context.Context, sandboxID string) (*types
 func (c *controllerLocal) Update(
 	ctx context.Context,
 	sandboxID string,
-	sandbox sandbox.Sandbox,
+	sb sandbox.Sandbox,
 	fields ...string) error {
+	svc, err := c.getSandbox(ctx, sandboxID)
+	if err != nil {
+		return err
+	}
+
+	req := &runtimeAPI.UpdateSandboxRequest{
+		SandboxID: sandboxID,
+		Sandbox:   sandbox.ToProto(&sb),
+		Fields:    fields,
+	}
+
+	// Shims are not required to implement UpdateSandbox, in which case ttrpc
+	// answers with an unimplemented error that callers are expected to tolerate.
+	if _, err := svc.UpdateSandbox(ctx, req); err != nil {
+		return fmt.Errorf("failed to update sandbox %s: %w", sandboxID, errgrpc.ToNative(err))
+	}
+
 	return nil
 }
 
